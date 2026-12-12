@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    if type "update-initramfs" &> /dev/null; then
+        echo "Configuring initramfs, please wait..."
+        update-initramfs -u || :
+    fi
+fi

@@ -1,0 +1,62 @@
+#!/usr/bin/make -f
+
+include /usr/share/dpkg/architecture.mk
+
+MULTIARCH := $(DEB_HOST_MULTIARCH)
+LIBDIR := /usr/lib/$(MULTIARCH)
+VERSION := $(shell dpkg-parsechangelog -SVersion | cut -d- -f1)
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	make application
+	make utils
+	rm -f src/kernel-config.h
+	rm -rf src/configure-tests/feature-tests/build/
+
+override_dh_auto_install:
+	# --- libelastio-snap1 ---
+	install -d debian/libelastio-snap1/$(LIBDIR)
+	install -m 0755 lib/libelastio-snap.so.1 debian/libelastio-snap1/$(LIBDIR)/
+
+	# --- libelastio-snap-dev ---
+	install -d debian/libelastio-snap-dev/$(LIBDIR)/pkgconfig
+	install -d debian/libelastio-snap-dev/usr/include/elastio-snap
+	ln -sf libelastio-snap.so.1 debian/libelastio-snap-dev/$(LIBDIR)/libelastio-snap.so
+	sed -e "s:@prefix@:/usr:g" \
+	    -e "s:@libdir@:$(LIBDIR):g" \
+	    -e "s:@includedir@:/usr/include/elastio-snap:g" \
+	    -e "s:@PACKAGE_VERSION@:$(VERSION):g" \
+	    dist/libelastio-snap.pc.in \
+	    > debian/libelastio-snap-dev/$(LIBDIR)/pkgconfig/libelastio-snap.pc
+	install -m 0644 lib/libelastio-snap.h debian/libelastio-snap-dev/usr/include/elastio-snap/
+	install -m 0644 src/elastio-snap.h debian/libelastio-snap-dev/usr/include/elastio-snap/
+
+	# --- elastio-snap-utils ---
+	install -d debian/elastio-snap-utils/usr/bin
+	install -d debian/elastio-snap-utils/etc/bash_completion.d
+	install -d debian/elastio-snap-utils/usr/share/man/man8
+	install -d debian/elastio-snap-utils/var/lib/elastio/dla
+	install -d debian/elastio-snap-utils/usr/share/initramfs-tools/hooks
+	install -d debian/elastio-snap-utils/usr/share/initramfs-tools/scripts/init-premount
+	install -d debian/elastio-snap-utils/lib/systemd/system-shutdown
+	install -m 0755 app/elioctl debian/elastio-snap-utils/usr/bin/
+	install -m 0755 utils/elastio-update-img debian/elastio-snap-utils/usr/bin/
+	install -m 0755 app/bash_completion.d/elioctl debian/elastio-snap-utils/etc/bash_completion.d/
+	install -m 0644 doc/elioctl.8 debian/elastio-snap-utils/usr/share/man/man8/
+	install -m 0644 doc/elastio-update-img.8 debian/elastio-snap-utils/usr/share/man/man8/
+	install -m 0755 dist/initramfs/reload debian/elastio-snap-utils/var/lib/elastio/dla/
+	install -m 0755 dist/initramfs/initramfs-tools/hooks/elastio-snap debian/elastio-snap-utils/usr/share/initramfs-tools/hooks/
+	install -m 0755 dist/initramfs/initramfs-tools/scripts/elastio-snap debian/elastio-snap-utils/usr/share/initramfs-tools/scripts/init-premount/
+	install -m 0755 dist/system-shutdown/elastio.shutdown debian/elastio-snap-utils/lib/systemd/system-shutdown/
+
+	# --- elastio-snap-dkms ---
+	install -d debian/elastio-snap-dkms/etc/modules-load.d
+	install -d debian/elastio-snap-dkms/usr/src
+	install -m 0644 dist/elastio-snap-modprobe-conf debian/elastio-snap-dkms/etc/modules-load.d/elastio-snap.conf
+	rsync -a --exclude='configure-tests/feature-tests/build' --exclude='*.git*' src/ debian/elastio-snap-dkms/usr/src/elastio-snap-$(VERSION)/
+	sed "s/@MODULE_VERSION@/$(VERSION)/g" dist/elastio-snap-dkms-conf > debian/elastio-snap-dkms/usr/src/elastio-snap-$(VERSION)/dkms.conf
+
+override_dh_shlibdeps:
+	dh_shlibdeps -Xlibelastio-snap.so

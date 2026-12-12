@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+rmmod elastio-snap &> /dev/null || :
+if [ "$1" = "configure" ]; then
+    VER=$(dpkg-query -W -f='${Version}' elastio-snap-dkms | cut -d- -f1)
+    if [ -f /usr/lib/dkms/common.postinst ]; then
+        /usr/lib/dkms/common.postinst elastio-snap "$VER" || exit $?
+    else
+        dkms add "elastio-snap/$VER"
+        dkms autoinstall || exit $?
+    fi
+    modinfo elastio-snap &> /dev/null && modprobe elastio-snap || :
+fi

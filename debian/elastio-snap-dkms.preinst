@@ -1,0 +1,4 @@
+#!/bin/sh
+set -e
+dkms status elastio-snap | awk -F'[, /]*' {'print $2'} | xargs -I{} dkms remove -m elastio-snap -v {} --all || :
+rm -rf /var/lib/dkms/elastio-snap/ &> /dev/null || :

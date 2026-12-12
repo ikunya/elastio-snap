@@ -1,0 +1,10 @@
+libelastio-snap.so.1 libelastio-snap1 #MINVER#
+ elastio_snap_destroy@Base 0.12.11-1
+ elastio_snap_get_free_minor@Base 0.12.11-1
+ elastio_snap_info@Base 0.12.11-1
+ elastio_snap_reconfigure@Base 0.12.11-1
+ elastio_snap_reload_incremental@Base 0.12.11-1
+ elastio_snap_reload_snapshot@Base 0.12.11-1
+ elastio_snap_setup_snapshot@Base 0.12.11-1
+ elastio_snap_transition_incremental@Base 0.12.11-1
+ elastio_snap_transition_snapshot@Base 0.12.11-1

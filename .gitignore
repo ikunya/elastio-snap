@@ -1,6 +1,7 @@
 # Binaries
 app/elioctl
 utils/elastio-update-img
+utils/nl_debug
 
 # Dynamically generated files
 src/kernel-config.h
@@ -24,3 +25,26 @@ pkgbuild/
 .github/buildbox/.vagrant
 .jenkins/buildbox/.vagrant
 .jenkins/buildbox@tmp
+
+# Debian / dpkg-buildpackage output
+*.deb
+*.buildinfo
+*.build
+*.changes
+*.dsc
+debian/.debhelper/
+debian/*.debhelper.log
+debian/*.substvars
+debian/files
+debian/debhelper-build-stamp
+debian/tmp/
+debian/elastio-snap-dkms/
+debian/elastio-snap-utils/
+debian/libelastio-snap1/
+debian/libelastio-snap-dev/
+
+# elio-backup test output
+tests/results/
+
+# local environment overrides
+/elastio.env

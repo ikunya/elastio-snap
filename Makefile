@@ -12,6 +12,14 @@ EUID := $(shell id -u -r)
 BUILDDIR := $(CURDIR)/pkgbuild
 KERNEL_CONFIG := src/kernel-config.h
 
+# Release number for package builds (override with: make deb RELEASE_NUMBER=1)
+RELEASE_NUMBER ?= 1
+
+# Debian host architecture and source package version, used to collect the
+# .deb/.ddeb files produced by dpkg-buildpackage into pkgbuild/DEBS.
+DEB_ARCH := $(shell dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null)
+DEB_VERSION := $(shell dpkg-parsechangelog -SVersion 2>/dev/null)
+
 # Flags to pass to debbuild/rpmbuild
 PKGBUILDFLAGS := --define "_topdir $(BUILDDIR)"  --define "_release $(RELEASE_NUMBER)" -ba --with devmode
 
@@ -46,10 +54,10 @@ library: library-shared library-static
 application-static: library-static
 	$(MAKE) -C app CCFLAGS="$(CCFLAGS) -I$(BASE_DIR)/src -I$(BASE_DIR)/lib"
 
-application: check_root library-shared
+application: library-shared
 	$(MAKE) -C app CCFLAGS="$(CCFLAGS) -I$(BASE_DIR)/src -I$(BASE_DIR)/lib" shared
 
-utils: check_root library-shared
+utils: library-shared
 	$(MAKE) -C utils CCFLAGS="$(CCFLAGS) -I$(BASE_DIR)/src -I$(BASE_DIR)/lib -D_XOPEN_SOURCE=500"
 
 clean:
@@ -66,8 +74,13 @@ pkgprep: pkgclean
 	tar --exclude=./pkgbuild --exclude=.git --transform 's,^\.,elastio-snap,' -czf $(BUILDDIR)/SOURCES/elastio-snap.tar.gz .
 	cp dist/elastio-snap.spec $(BUILDDIR)/SPECS/elastio-snap.spec
 
-deb: check_root pkgprep
-	debbuild $(PKGBUILDFLAGS) $(BUILDDIR)/SPECS/elastio-snap.spec
+deb:
+	dpkg-buildpackage -us -uc -b
+	mkdir -p $(BUILDDIR)/DEBS/all $(BUILDDIR)/DEBS/$(DEB_ARCH)
+	for f in ../*_$(DEB_VERSION)_*.deb ../*_$(DEB_VERSION)_*.ddeb; do \
+	  [ -e "$$f" ] || continue; \
+	  case "$$f" in *_all.deb) mv "$$f" $(BUILDDIR)/DEBS/all/;; *) mv "$$f" $(BUILDDIR)/DEBS/$(DEB_ARCH)/;; esac; \
+	done
 
 rpm: check_root pkgprep
 	rpmbuild $(PKGBUILDFLAGS) $(BUILDDIR)/SPECS/elastio-snap.spec

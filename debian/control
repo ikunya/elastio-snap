@@ -1,0 +1,45 @@
+Source: elastio-snap
+Section: admin
+Priority: optional
+Maintainer: AWASHIRO Ikuya <ikunya@gmail.com>
+Build-Depends: debhelper-compat (= 13),
+               gcc,
+               make,
+               rsync
+Standards-Version: 4.4.2
+Homepage: https://github.com/elastio/elastio-snap
+Rules-Requires-Root: no
+
+Package: libelastio-snap1
+Architecture: any
+Multi-Arch: same
+Section: libs
+Depends: libc6 (>= 2.17), ${misc:Depends}
+Description: library for elastio-snap kernel module
+ The library for communicating with the elastio-snap kernel module.
+
+Package: libelastio-snap-dev
+Architecture: any
+Multi-Arch: same
+Section: libdevel
+Depends: libelastio-snap1 (= ${binary:Version}), ${misc:Depends}
+Description: development files for elastio-snap
+ Files for developing applications to use elastio-snap.
+
+Package: elastio-snap-utils
+Architecture: any
+Section: admin
+Depends: elastio-snap-dkms (= ${binary:Version}),
+         libelastio-snap1 (= ${binary:Version}),
+         ${shlibs:Depends}, ${misc:Depends}
+Recommends: bash-completion
+Description: utilities for elastio-snap kernel module
+ Utilities for elastio-snap to use the kernel module.
+
+Package: elastio-snap-dkms
+Architecture: all
+Section: kernel
+Pre-Depends: dkms (>= 2.3)
+Depends: dkms (>= 2.3), make, ${misc:Depends}
+Description: DKMS sources for elastio-snap kernel module
+ Kernel module source for elastio-snap managed by DKMS.
