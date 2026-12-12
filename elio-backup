@@ -1,0 +1,2116 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROCS_INFO="/proc/elastio-snap-info"
+COW_SUFFIX=".elastio-cow"
+LOCK_DIR="/run/elio-backup"
+LOCAL_COW_DIR="/var/lib/elio-backup"
+COW_DIR=""
+TMP_DIR=""
+ELIO_POST_MSG_FILE=""
+BACKEND="local"
+REMOTE=""
+RPATH=""
+SSH_CTL=""
+SSH_PORT=""
+SSH_IDENTITY=""
+FTP_URL=""
+FTP_USER=""
+FTP_PASS=""
+COMPRESS_TOOL=""
+COMPRESS_CMD=""
+DECOMPRESS_CMD=""
+EXT=""
+
+log() { printf '[elio-backup] %s\n' "$*"; }
+err() { printf '[elio-backup] ERROR: %s\n' "$*" >&2; }
+die() { err "$1"; exit "${2:-1}"; }
+
+# Post-completion messages: stdout in CLI, file in GUI
+post_msg() {
+    if [[ -n "$ELIO_POST_MSG_FILE" ]]; then
+        printf '%s\n' "$*" >> "$ELIO_POST_MSG_FILE"
+    else
+        printf '%s\n' "$*"
+    fi
+}
+
+cleanup() {
+    # Close SSH master connection if open
+    if [[ -n "$REMOTE" && -n "$SSH_CTL" && -S "$SSH_CTL" ]]; then
+        ssh -O exit -o ControlPath="$SSH_CTL" "$REMOTE" true 2>/dev/null || true
+    fi
+    if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+        rm -rf "$TMP_DIR"
+    fi
+}
+trap cleanup EXIT
+
+# --- SSH helper: all remote SSH calls go through this for connection reuse ---
+ssh_run() {
+    local target="$1"; shift
+    local ssh_extra=()
+    [[ -n "$SSH_PORT" ]] && ssh_extra+=(-p "$SSH_PORT")
+    [[ -n "$SSH_IDENTITY" ]] && ssh_extra+=(-i "$SSH_IDENTITY")
+    if [[ -n "$SSH_CTL" ]]; then
+        ssh -o ControlMaster=auto -o ControlPath="$SSH_CTL" -o ControlPersist=60 -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "${ssh_extra[@]}" "$target" "$@"
+    else
+        ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "${ssh_extra[@]}" "$target" "$@"
+    fi
+}
+
+# --- Path parsing: ftp://[user@]host[:port]/path | [user@]host:/path | /path ---
+parse_path() {
+    local p="$1"
+    local scheme="${p%%://*}"
+    if [[ "$p" == ftp://* || "$p" == ftps://* ]]; then
+        BACKEND="ftp"
+        local rest="${p#*://}"
+        local user_host_port="${rest%%/*}"
+        if [[ "$rest" == */* ]]; then
+            RPATH="/${rest#*/}"
+        else
+            RPATH="/"
+        fi
+        if [[ "$user_host_port" == *@* ]]; then
+            FTP_USER="${user_host_port%%@*}"
+            FTP_URL="${scheme}://${user_host_port#*@}"
+        else
+            FTP_USER=""
+            FTP_URL="${scheme}://${user_host_port}"
+        fi
+        REMOTE=""
+        SSH_CTL=""
+    elif [[ "$p" == *:* && -n "${p%%:*}" && "${p%%:*}" != /* && "${p%%:*}" != *://* ]]; then
+        BACKEND="ssh"
+        local host_part="${p%%:*}"
+        REMOTE="$host_part"
+        RPATH="${p#*:}"
+        local hash
+        hash="$(echo -n "${REMOTE}:${SSH_PORT:-22}" | md5sum | cut -c1-12)"
+        SSH_CTL="/tmp/elio-backup-ssh-${hash}"
+        FTP_URL=""
+        FTP_USER=""
+        FTP_PASS=""
+    else
+        BACKEND="local"
+        REMOTE=""
+        RPATH="$p"
+        SSH_CTL=""
+        FTP_URL=""
+        FTP_USER=""
+        FTP_PASS=""
+    fi
+}
+
+# --- Compression ---
+setup_compress() {
+    local tool="$1"
+    case "$tool" in
+        zstd) COMPRESS_CMD="zstd -T0 -q -c";  DECOMPRESS_CMD="zstd -T0 -d -c"; EXT=".zst" ;;
+        xz)   COMPRESS_CMD="xz -T0 -z -c";    DECOMPRESS_CMD="xz -d -c";       EXT=".xz" ;;
+        pigz) COMPRESS_CMD="pigz -c";         DECOMPRESS_CMD="pigz -d -c";     EXT=".gz" ;;
+        gzip) COMPRESS_CMD="gzip -c";         DECOMPRESS_CMD="gzip -d -c";     EXT=".gz" ;;
+    esac
+    COMPRESS_TOOL="$tool"
+}
+
+detect_compress() {
+    local tool
+    for tool in zstd xz pigz gzip; do
+        if command -v "$tool" &>/dev/null; then
+            setup_compress "$tool"
+            return 0
+        fi
+    done
+    die "圧縮ツールが1つも存在しません (zstd/xz/pigz/gzip)" 4
+}
+
+detect_compress_from_ext() {
+    local ext="$1"
+    case "$ext" in
+        zst) setup_compress zstd ;;
+        xz)  setup_compress xz ;;
+        gz)  if command -v pigz &>/dev/null; then setup_compress pigz; else setup_compress gzip; fi ;;
+        *)   die "不明な圧縮拡張子: .$ext" 10 ;;
+    esac
+    command -v "$COMPRESS_TOOL" &>/dev/null || die "圧縮ツール $COMPRESS_TOOL が存在しません" 4
+}
+
+# --- Remote I/O helpers (use global BACKEND, REMOTE, RPATH, FTP_URL) ---
+# rexp: expand leading ~ to $HOME for remote shell (use double quotes in cmd)
+rexp() { printf '%s' "${1/#\~/\$HOME}"; }
+
+r_cat() {
+    case "$BACKEND" in
+        ssh) local rp; rp="$(rexp "$RPATH")"; ssh_run "$REMOTE" "cat \"$rp\"" ;;
+        ftp) lftp_run "cat \"$RPATH\"" ;;
+        *)   cat "$RPATH" ;;
+    esac
+}
+
+r_write() {
+    case "$BACKEND" in
+        ssh) local rp; rp="$(rexp "$RPATH")"; ssh_run "$REMOTE" "cat > \"$rp\"" ;;
+        ftp)
+            local fifo="$TMP_DIR/upload-fifo"
+            mkfifo "$fifo"
+            lftp_run "put $fifo \"$RPATH\"" &
+            local pid=$!
+            cat > "$fifo"
+            wait "$pid" || die "FTP アップロードに失敗しました: $RPATH" 5
+            rm -f "$fifo"
+            ;;
+        *)   cat > "$RPATH" ;;
+    esac
+}
+
+r_write_new() {
+    case "$BACKEND" in
+        ssh) local rp; rp="$(rexp "$RPATH")"; ssh_run "$REMOTE" "cat > \"$rp.new\"" ;;
+        ftp)
+            local fifo="$TMP_DIR/upload-fifo"
+            mkfifo "$fifo"
+            lftp_run "put $fifo \"${RPATH}.new\"" &
+            local pid=$!
+            cat > "$fifo"
+            wait "$pid" || die "FTP アップロードに失敗しました: ${RPATH}.new" 5
+            rm -f "$fifo"
+            ;;
+        *)   cat > "${RPATH}.new" ;;
+    esac
+}
+
+r_mv_new() {
+    case "$BACKEND" in
+        ssh) local rp; rp="$(rexp "$RPATH")"; ssh_run "$REMOTE" "mv \"$rp.new\" \"$rp\"" ;;
+        ftp) lftp_run "rename \"${RPATH}.new\" \"$RPATH\"" ;;
+        *)   mv "${RPATH}.new" "$RPATH" ;;
+    esac
+}
+
+r_exists() {
+    case "$BACKEND" in
+        ssh) local rp; rp="$(rexp "$RPATH")"; ssh_run "$REMOTE" "test -f \"$rp\"" 2>/dev/null ;;
+        ftp) lftp_run "ls \"$RPATH\"" &>/dev/null ;;
+        *)   [[ -f "$RPATH" ]] ;;
+    esac
+}
+
+r_size() {
+    case "$BACKEND" in
+        ssh) local rp; rp="$(rexp "$RPATH")"; ssh_run "$REMOTE" "stat -c%s \"$rp\"" ;;
+        ftp) lftp_run "size \"$RPATH\"" ;;
+        *)   stat -c%s "$RPATH" ;;
+    esac
+}
+
+r_mkdir() {
+    case "$BACKEND" in
+        ssh) local rp; rp="$(rexp "$1")"; ssh_run "$REMOTE" "mkdir -p \"$rp\"" ;;
+        ftp) lftp_run "mkdir -p \"$1\"" ;;
+        *)   mkdir -p "$1" ;;
+    esac
+}
+
+# Find existing image: sets RPATH to full path with extension, returns 0 if found
+find_existing_image() {
+    local base="$1" ext
+    for ext in .zst .xz .gz; do
+        RPATH="${base}${ext}"
+        if r_exists 2>/dev/null; then
+            detect_compress_from_ext "${ext#.}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# --- SSH ---
+ssh_check() {
+    local target="$1"
+    local ssh_extra=()
+    [[ -n "$SSH_PORT" ]] && ssh_extra+=(-p "$SSH_PORT")
+    [[ -n "$SSH_IDENTITY" ]] && ssh_extra+=(-i "$SSH_IDENTITY")
+    # Try key-based auth first (BatchMode: no prompts at all)
+    if ssh -o BatchMode=yes -o ControlMaster=auto -o ControlPath="$SSH_CTL" -o ControlPersist=60 -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "${ssh_extra[@]}" "$target" true 2>/dev/null; then
+        return 0
+    fi
+    # BatchMode failed: needs passphrase or password
+    if [[ -t 0 ]]; then
+        # Interactive: prompt once (establishes master for subsequent calls)
+        ssh -o ControlMaster=auto -o ControlPath="$SSH_CTL" -o ControlPersist=60 -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new "${ssh_extra[@]}" "$target" true
+    else
+        err "$target への SSH 接続に失敗しました。"
+        err "非対話環境では鍵認証が必要です:"
+        err "  - ssh-keygen + ssh-copy-id で鍵を配布する"
+        err "  - ssh-agent + ssh-add でパスフレーズを事前登録する"
+        err "  - -i で秘密鍵ファイルを指定する"
+        exit 11
+    fi
+}
+
+# --- FTP (lftp) ---
+check_lftp() {
+    command -v lftp &>/dev/null || die "lftp が必要です (lftp パッケージをインストールしてください)" 4
+}
+
+lftp_run() {
+    local cmd="$1"
+    local args=(--norc -c "$cmd")
+    local auth_args=()
+    if [[ -n "$FTP_USER" ]]; then
+        auth_args+=(-u "$FTP_USER")
+    fi
+    if [[ -n "$FTP_PASS" ]]; then
+        auth_args+=(--env-password)
+    fi
+    LFTP_PASSWORD="${FTP_PASS:-}" lftp "${auth_args[@]}" "${args[@]}" "$FTP_URL"
+}
+
+ftp_check() {
+    check_lftp
+    log "FTP 接続確認: $FTP_URL ..."
+    if ! lftp_run "ls /" &>/dev/null; then
+        err "FTP 接続に失敗しました: $FTP_URL"
+        err "認証情報の確認方法:"
+        err "  1. ~/.netrc に登録する:"
+        err "     machine <host> login <user> password <pass>"
+        err "  2. LFTP_PASSWORD 環境変数を設定する:"
+        err "     LFTP_PASSWORD='secret' elio-backup /dev/sda1 ftp://user@host/path"
+        err "  3. URL にユーザー名を含める (パスワードは netrc から):"
+        err "     elio-backup /dev/sda1 ftp://user@host/path"
+        exit 11
+    fi
+    log "OK"
+}
+
+# --- Block device ---
+validate_bdev() {
+    [[ -e "$1" ]] || die "ブロックデバイスが存在しません: $1" 3
+    [[ -b "$1" ]] || die "ブロックデバイスではありません: $1" 3
+}
+
+is_mounted() {
+    local dev
+    dev="$(realpath "$1" 2>/dev/null || echo "$1")"
+    findmnt -rn -S "$dev" &>/dev/null
+}
+
+# --- Module ---
+check_module() {
+    if ! lsmod | grep -q '^elastio_snap'; then
+        log "カーネルモジュールをロード中..."
+        modprobe elastio-snap || die "modprobe elastio-snap に失敗しました" 2
+    fi
+}
+
+# --- State: get minor for bdev from /proc, empty if not found ---
+get_minor() {
+    [[ -f "$PROCS_INFO" ]] || return 1
+    python3 -c "
+import json,sys
+d=json.load(open('$PROCS_INFO'))
+for x in d.get('devices',[]):
+    if x.get('block_device')=='$1': print(x['minor']);break
+else: sys.exit(1)" 2>/dev/null
+}
+
+get_state() {
+    [[ -f "$PROCS_INFO" ]] || return 1
+    python3 -c "
+import json,sys
+d=json.load(open('$PROCS_INFO'))
+for x in d.get('devices',[]):
+    if x.get('block_device')=='$1': print(x['state']);break
+else: sys.exit(1)" 2>/dev/null
+}
+
+# --- COW path (always local) ---
+get_cow_path() {
+    local image_base="$1"
+    local name
+    name="$(basename "$image_base")"
+    if [[ -n "$COW_DIR" ]]; then
+        echo "$COW_DIR/$name.$COW_SUFFIX"
+    elif [[ -n "$REMOTE" ]]; then
+        echo "$LOCAL_COW_DIR/$name.$COW_SUFFIX"
+    else
+        echo "$(dirname "$image_base")/$name.$COW_SUFFIX"
+    fi
+}
+
+# Create a temp directory for COW/temp files (respects -C option)
+make_work_dir() {
+    local base="${COW_DIR:-/var/tmp}"
+    mkdir -p "$base"
+    mktemp -d "$base/elio-backup.XXXXXX"
+}
+
+# Dump /proc info for debugging
+debug_proc() {
+    if [[ -f "$PROCS_INFO" ]]; then
+        err "--- /proc/elastio-snap-info ---"
+        cat "$PROCS_INFO" >&2
+        err "-------------------------------"
+    fi
+}
+
+# --- Full backup ---
+do_full_backup() {
+    local bdev="$1" image_base="$2"
+    local minor cow_path image_full
+    minor="$(elioctl get-free-minor)" || die "空き minor がありません" 8
+    cow_path="$(get_cow_path "$image_base")"
+    image_full="${image_base}${EXT}"
+
+    mkdir -p "$(dirname "$cow_path")"
+    r_mkdir "$(dirname "$image_full")"
+
+    log "setup-snapshot (minor=$minor)..."
+    elioctl setup-snapshot "$bdev" "$cow_path" "$minor" || { debug_proc; die "setup-snapshot に失敗しました" 5; }
+
+    log "dd + 圧縮${BACKEND:+ ($BACKEND 転送)}中..."
+    RPATH="$image_full"
+    dd if="/dev/elastio-snap$minor" bs=4M | eval "$COMPRESS_CMD" | r_write \
+        || die "フルバックアップ（dd/圧縮/転送）に失敗しました" 5
+
+    log "transition-to-incremental..."
+    elioctl transition-to-incremental "$minor" || { debug_proc; die "transition-to-incremental に失敗しました" 5; }
+    log "完了: $image_full"
+}
+
+# --- Incremental backup ---
+do_incremental_backup() {
+    local bdev="$1" image_base="$2"
+    local minor cow_path new_cow_path raw image_full
+    minor="$(get_minor "$bdev")" || die "状態が壊れています (minor 取得失敗)" 7
+    cow_path="$(get_cow_path "$image_base")"
+    new_cow_path="${cow_path}.new"
+    image_full="${image_base}${EXT}"
+
+    [[ -f "$cow_path" ]] || { debug_proc; die "COW ファイルが存在しません: $cow_path" 7; }
+
+    TMP_DIR="$(make_work_dir)"
+    raw="$TMP_DIR/image.raw"
+
+    log "transition-to-snapshot (minor=$minor)..."
+    elioctl transition-to-snapshot "$new_cow_path" "$minor" || { debug_proc; die "transition-to-snapshot に失敗しました" 6; }
+
+    log "イメージ展開中..."
+    RPATH="$image_full"
+    r_cat | eval "$DECOMPRESS_CMD" > "$raw" || die "イメージ展開に失敗しました" 6
+
+    log "増分マージ中..."
+    elastio-update-img "/dev/elastio-snap$minor" "$cow_path" "$raw" || die "elastio-update-img に失敗しました" 6
+
+    log "再圧縮 + 転送中..."
+    eval "$COMPRESS_CMD" < "$raw" | r_write_new || die "再圧縮/転送に失敗しました" 6
+    r_mv_new
+
+    rm -f "$cow_path"
+    mv "$new_cow_path" "$cow_path"
+
+    log "transition-to-incremental..."
+    elioctl transition-to-incremental "$minor" || { debug_proc; die "transition-to-incremental に失敗しました" 6; }
+    log "完了: $image_full"
+}
+
+# --- Backup main ---
+do_backup() {
+    local bdev="$1" image_path="$2"
+    parse_path "$image_path"
+    local image_base="$RPATH"
+
+    [[ $EUID -eq 0 ]] || die "root 権限で実行してください" 1
+    validate_bdev "$bdev"
+    [[ "$image_path" == */ ]] && die "backup_image はファイルパスを指定してください（末尾の / を除去）: $image_path"
+
+
+
+    # flock
+    mkdir -p "$LOCK_DIR"
+    local lockfile="$LOCK_DIR/$(basename "$bdev").lock"
+    exec 200>"$lockfile"
+    flock -n 200 || die "他のバックアップが実行中です: $bdev" 1
+
+    case "$BACKEND" in
+        ssh) log "SSH 接続確認: $REMOTE ..."; ssh_check "$REMOTE"; log "OK" ;;
+        ftp) ftp_check ;;
+    esac
+
+    check_module
+
+    local minor
+    if minor="$(get_minor "$bdev")" 2>/dev/null; then
+        if find_existing_image "$image_base"; then
+            local cow_check dev_state
+            cow_check="$(get_cow_path "$image_base")"
+            dev_state="$(get_state "$bdev")"
+            if [[ -f "$cow_check" && "$dev_state" == "2" ]]; then
+                log "状態: incremental → 増分バックアップ実行"
+                do_incremental_backup "$bdev" "$image_base"
+            else
+                local reason=""
+                [[ ! -f "$cow_check" ]] && reason="COW ファイルが存在しません"
+                [[ "$dev_state" != "2" ]] && reason="state=${dev_state:-unknown} (incremental 以外)"
+                log "${reason}。状態をリセットしてフルバックアップを実行します..."
+                elioctl destroy "$minor" || die "elioctl destroy $minor に失敗しました" 7
+                detect_compress
+                log "圧縮ツール: $COMPRESS_TOOL"
+                do_full_backup "$bdev" "$image_base"
+            fi
+        else
+            log "既存のイメージが見つかりません。スナップショット状態をリセットしてフルバックアップを実行します..."
+            elioctl destroy "$minor" || die "elioctl destroy $minor に失敗しました" 7
+            detect_compress
+            log "圧縮ツール: $COMPRESS_TOOL"
+            do_full_backup "$bdev" "$image_base"
+        fi
+    else
+        log "状態: なし → フルバックアップ実行"
+        detect_compress
+        log "圧縮ツール: $COMPRESS_TOOL"
+        do_full_backup "$bdev" "$image_base"
+    fi
+}
+
+# --- Restore ---
+do_restore() {
+    local shrink_size=""
+    local pairs=()
+
+    # Parse options
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --shrink) shrink_size="$2"; shift 2 ;;
+            *) pairs+=("$1"); shift ;;
+        esac
+    done
+
+    [[ $EUID -eq 0 ]] || die "root 権限で実行してください" 1
+    [[ ${#pairs[@]} -ge 1 ]] || die "少なくとも1つの <image>:<bdev> ペアを指定してください" 1
+
+    # Parse and validate all pairs
+    local images=() bdevs=()
+    for pair in "${pairs[@]}"; do
+        local img="${pair%%:*}" bdev="${pair##*:}"
+        [[ "$img" != "$pair" ]] || die "形式エラー: $pair （<image>:<bdev> で指定）" 1
+        images+=("$img")
+        bdevs+=("$bdev")
+        validate_bdev "$bdev"
+        if is_mounted "$bdev"; then
+            die "$bdev はマウントされています。先にアンマウントしてください" 3
+        fi
+    done
+
+    # Show summary
+    echo ""
+    echo "================= リストア内容 ================="
+    local i
+    for i in "${!images[@]}"; do
+        parse_path "${images[$i]}"
+        r_exists || die "イメージが見つかりません: ${images[$i]}" 10
+        printf '  [%d] %s → %s\n' "$((i+1))" "${images[$i]}" "${bdevs[$i]}"
+    done
+    echo "==============================================="
+    echo ""
+
+    # Single confirmation for all
+    printf 'WARNING: 上記 %d 個のブロックデバイスの全データが上書きされます。\n続行しますか？ [y/N]: ' "${#pairs[@]}"
+    local ans
+    read -r ans
+    [[ "$ans" == "y" || "$ans" == "Y" ]] || { log "キャンセルしました"; exit 1; }
+
+    # Execute all restores
+    for i in "${!images[@]}"; do
+        parse_path "${images[$i]}"
+        local ext="${RPATH##*.}"
+        detect_compress_from_ext "$ext"
+
+        case "$BACKEND" in
+            ssh) log "SSH 接続確認: $REMOTE ..."; ssh_check "$REMOTE" ;;
+            ftp) ftp_check ;;
+        esac
+
+        log "[$((i+1))/${#pairs[@]}] リストア: ${images[$i]} → ${bdevs[$i]}"
+        if [[ -n "$shrink_size" ]]; then
+            log "展開 + 縮小 ($shrink_size) + 書き込み中..."
+            local tmp_dir_r tmp_img_r
+            tmp_dir_r="$(make_work_dir)"
+            tmp_img_r="$tmp_dir_r/image.raw"
+            r_cat | eval "$DECOMPRESS_CMD" > "$tmp_img_r" || die "イメージ展開に失敗しました: ${images[$i]}" 9
+            shrink_and_write "$tmp_img_r" "${bdevs[$i]}" "$shrink_size"
+            rm -rf "$tmp_dir_r"
+        else
+            log "展開 + 書き込み中..."
+            r_cat | eval "$DECOMPRESS_CMD" | dd of="${bdevs[$i]}" bs=4M status=progress || die "リストア（展開/書き込み）に失敗しました: ${bdevs[$i]}" 9
+        fi
+    done
+    sync
+    log "全 ${#pairs[@]} 個のリストアが完了しました"
+}
+
+# --- Help ---
+usage() {
+    cat <<'EOF'
+elio-backup - elastio-snap によるブロックデバイス バックアップ/リストアツール
+
+使い方:
+  elio-backup [-p <port>] <block_device> <backup_image>
+  elio-backup [-p <port>] restore [--shrink <size>] <image>:<bdev> [<image>:<bdev> ...]
+  elio-backup [-p <port>] export [--boot mbr|efi|hybrid] -o <output> <image1> [image2 ...]
+  elio-backup clone [--grow] [--verify] [--bs <size>] <src_disk> <dst_disk>
+  elio-backup dup [--bs <size>] [--no-zero] [--verify] [--shrink <size>] <src>:<dst> [...]
+  elio-backup gui
+  elio-backup -h | --help
+
+オプション:
+  -p, -P <port>  SSH ポート番号（デフォルト: 22）
+  -i <identity>  SSH 秘密鍵ファイルのパス
+  -C <dir>       COW/一時ファイルの保存先ディレクトリ（デフォルト: /var/tmp）
+
+ 引数:
+  <block_device>   ソース/ターゲットのブロックデバイス
+                   マウント済みのパーティションを指定する
+                   例: /dev/sda1, /dev/vda2
+                   注: ディスク全体 (/dev/sda) はサポートしない
+  <backup_image>   バックアップイメージのベースパス（圧縮拡張子は自動付与）
+                   ローカル: /backups/sda1.img
+                   SSH:    user@host:/backups/sda1.img
+                   FTP:    ftp://[user@]host[:port]/backups/sda1.img
+                   FTPS:   ftps://[user@]host[:port]/backups/sda1.img
+
+ サブコマンド:
+  (なし)           バックアップ実行（初回=フル、以降=増分）
+  restore          バックアップイメージをブロックデバイスにリストア
+                    オプション:
+                      --shrink <size>  ファイルシステムを縮小してリストア (ext4/NTFS)
+  export           複数パーティションイメージをディスクイメージに統合 (VM 用)
+  clone            ディスク全体を複製 (パーティションテーブル + 全パーティション)
+                    使い方: elio-backup clone [--grow] [--verify] <src_disk> <dst_disk>
+                    引数はディスク全体を指定する (/dev/nvme0n1, /dev/sda など)
+                    例: elio-backup clone --grow /dev/nvme1n1 /dev/nvme0n1
+                    オプション:
+                      --grow        dst が大きい場合、最後のパーティション+FS を自動拡張
+                      --verify      コピー後 src と dst を比較する (cksum)
+                      --bs <size>   dd ブロックサイズ (デフォルト 4M)
+  dup              パーティション 1 つを別ブロックデバイスに直接コピー
+                    使い方: elio-backup dup <src_partition>:<dst_partition> [...]
+                    引数はパーティションを指定する (/dev/nvme0n1p1, /dev/sda1 など)
+                    例: elio-backup dup /dev/sda1:/dev/sdb1
+                    オプション:
+                      --bs <size>   dd ブロックサイズ (デフォルト 4M)
+                      --no-zero     dst が大きい場合のゼロ埋めをしない
+                      --verify      コピー後 src と dst を比較する
+                      --shrink <size>  ファイルシステムを縮小してコピー (ext4/NTFS)
+
+  [clone と dup の使い分け]
+    clone: ディスク丸ごと複製 (GPT/MBR + 全パーティション)
+           新 SSD へのシステム移行、ディスクサイズ変更時の複製に
+    dup:   パーティション単位の直接コピー (パーティションテーブルはコピーしない)
+           特定のパーティションだけ別ディスクに置きたい場合
+  gui              zenity ダイアログによる GUI 起動（X11/Wayland 環境が必要）
+                   出力形式は拡張子で判定: .qcow2 / .vdi / .vmdk / .raw
+                   オプション:
+                     --boot mbr    BIOS Boot Partition (1MiB) を追加 (BIOS/legacy ブート用)
+                     --boot efi    EFI System Partition (512MB, FAT32) を追加 (UEFI ブート用)
+                     --boot hybrid 両方追加 (BIOS + UEFI)
+
+オプション:
+  -h, --help      このヘルプを表示して終了
+
+ 備考:
+  - 初回実行はフルバックアップ、2回目以降は増分バックアップが自動実行される
+  - 圧縮ツールは zstd > xz > pigz > gzip の順で自動選択される
+  - リモート指定 (user@host:/path) 時は SSH 経由でバックアップ/リストアする
+  - ftp:// / ftps:// 指定時は lftp 経由で FTP/FTPS サーバーにバックアップ/リストアする
+  - リストア時は y/N の確認プロンプトが表示される
+  - root 権限で実行すること
+  - 同一ブロックデバイスに対する同時実行は flock で排他される
+
+ FTP/FTPS 認証:
+  パスワードは以下のいずれかの方法で提供する (優先順):
+  1. LFTP_PASSWORD 環境変数 (推奨・スクリプト向き)
+     LFTP_PASSWORD='secret' elio-backup /dev/sda1 ftp://user@host/backups/sda1.img
+  2. ~/.netrc ファイル (永続的・権限 0600)
+     machine backup.example.com login myuser password mypass
+     → elio-backup /dev/sda1 ftp://backup.example.com/backups/sda1.img
+  3. URL にユーザー名を含む (パスワードは 1 または 2 から)
+     elio-backup /dev/sda1 ftp://user@backup.example.com/backups/sda1.img
+  注: パスワードを URL 内に含める (ftp://user:pass@host/) ことはサポートしない。
+      ps コマンドやシェル履歴に漏れるため。
+
+
+使用例:
+  # パーティションをローカルにバックアップ
+  $ sudo elio-backup /dev/sda1 /backups/sda1.img
+
+  # パーティションをリモートサーバーにバックアップ
+  $ sudo elio-backup /dev/sda1 backupuser@192.168.1.100:/backups/sda1.img
+
+  # 1つのパーティションをリストア
+  $ sudo elio-backup restore /backups/sda1.img.zst:/dev/sda1
+
+  # 複数パーティションを一括リストア（一貫性を保つ）
+  $ sudo elio-backup restore /backups/sda1.img.zst:/dev/sda1 /backups/sda2.img.zst:/dev/sda2
+
+  # リモートのイメージからリストア
+  $ sudo elio-backup restore backupuser@192.168.1.100:/backups/sda1.img.zst:/dev/sda1
+
+  # QEMU (qcow2) + UEFI ブート対応
+  $ elio-backup export --boot efi -o /backups/full-disk.qcow2 /backups/sda1.img.zst /backups/sda2.img.zst
+  $ qemu-system-x86_64 -drive file=/backups/full-disk.qcow2,if=virtio -m 2048 -enable-kvm
+
+  # VirtualBox (VDI) + BIOS ブート対応
+  $ elio-backup export --boot mbr -o /backups/full-disk.vdi /backups/sda1.img.zst /backups/sda2.img.zst
+
+  # BIOS + UEFI 両対応
+  $ elio-backup export --boot hybrid -o /backups/full-disk.qcow2 /backups/sda1.img.zst /backups/sda2.img.zst
+
+  # 1TB ext4 を 500GB に縮小して 512GB SSD にリストア
+  $ sudo elio-backup restore --shrink 500G /backups/sda1.img.zst:/dev/sdb1
+
+  # パーティションを新 SSD にクローン (ライブコピー)
+  $ sudo elio-backup dup /dev/sda1:/dev/sdb1 /dev/sda2:/dev/sdb2
+
+  # 縮小しながらコピー
+  $ sudo elio-backup dup --shrink 500G /dev/sda1:/dev/sdb1
+
+  # アンマウント済みパーティションの高速コピー + 検証
+  $ sudo umount /dev/sdb1
+  $ sudo elio-backup dup --verify /dev/sda1:/dev/sdb1
+
+  # 大きなディスクにコピー (残りゼロ埋めなし)
+  $ sudo elio-backup dup --no-zero /dev/sda1:/dev/sdb1
+
+  # 非標準 SSH ポート (2222) + 秘密鍵を指定して remote バックアップ
+  $ elio-backup -p 2222 -i /path/to/key /dev/sda1 user@host:/backups/sda1.img
+
+  # FTP サーバーにバックアップ (認証: LFTP_PASSWORD 環境変数)
+  $ LFTP_PASSWORD='secret' sudo elio-backup /dev/sda1 ftp://backupuser@ftp.example.com/backups/sda1.img
+
+  # FTPS (TLS) バックアップ (認証: ~/.netrc)
+  $ sudo elio-backup /dev/sda1 ftps://ftp.example.com/backups/sda1.img
+
+  # FTP 標準ポート以外 (2121)
+  $ sudo elio-backup /dev/sda1 ftp://backupuser@ftp.example.com:2121/backups/sda1.img
+
+  # FTP イメージからリストア
+  $ LFTP_PASSWORD='secret' sudo elio-backup restore ftp://ftp.example.com/backups/sda1.img.zst:/dev/sda1
+
+終了コード:
+  0  成功
+  1  引数エラー / キャンセル / 同時実行検出
+  2  カーネルモジュール未ロード
+  3  ブロックデバイス無効 / マウント済み
+  4  圧縮ツール不存在 / ディレクトリ作成失敗
+  5  フルバックアップ失敗
+  6  増分バックアップ失敗
+  7  elastio-snap 状態異常
+  8  空き minor 不存在
+  9  リストア失敗
+  10 リストア元イメージ不存在 / 拡張子不明
+  11 SSH 接続失敗
+
+詳細: SPEC-elio-backup.md を参照
+EOF
+}
+
+# --- export: combine partition images into a single disk image (VM) ---
+do_export() {
+    local output="" boot_mode="" images=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -o) output="$2"; shift 2 ;;
+            -o*) output="${1#-o}"; shift ;;
+            --boot) boot_mode="$2"; shift 2 ;;
+            --boot=*) boot_mode="${1#--boot=}"; shift ;;
+            *)  images+=("$1"); shift ;;
+        esac
+    done
+
+    [[ -n "$output" ]] || die "-o <output> を指定してください" 1
+    [[ ${#images[@]} -ge 1 ]] || die "少なくとも1つのイメージを指定してください" 1
+    command -v qemu-img &>/dev/null || die "qemu-img が必要です (qemu-utils パッケージ)" 4
+    [[ -z "$boot_mode" || "$boot_mode" == "mbr" || "$boot_mode" == "efi" || "$boot_mode" == "hybrid" ]] \
+        || die "--boot は mbr / efi / hybrid のいずれかを指定してください" 1
+
+    TMP_DIR="$(make_work_dir)"
+    local raw="$TMP_DIR/disk.raw"
+    local sector_size=512
+
+    # GPT partition type GUIDs
+    local GPT_TYPE_LINUX="0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+    local GPT_TYPE_BIOSBOOT="E19584A5-B9B1-4B7D-88D7-FA7AE9D19F27"
+    local GPT_TYPE_ESP="C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+
+    # Build sfdisk script
+    local sfdisk_lines="label: gpt"
+    local data_offsets=()
+    local total_sectors=2048  # GPT header ends at sector 2048
+
+    # Add boot partitions first (if requested)
+    if [[ "$boot_mode" == "mbr" || "$boot_mode" == "hybrid" ]]; then
+        sfdisk_lines+=$'\n'"start=2048, size=2048, type=${GPT_TYPE_BIOSBOOT}"
+        total_sectors=$(( total_sectors + 2048 ))
+    fi
+    if [[ "$boot_mode" == "efi" || "$boot_mode" == "hybrid" ]]; then
+        sfdisk_lines+=$'\n'"start=${total_sectors}, size=1048576, type=${GPT_TYPE_ESP}"
+        total_sectors=$(( total_sectors + 1048576 ))
+    fi
+
+    # Add data partitions
+    for img in "${images[@]}"; do
+        local size_bytes size_sectors aligned_sectors
+        local ext="${img##*.}"
+        parse_path "$img"
+        if [[ "$ext" == "zst" || "$ext" == "xz" || "$ext" == "gz" ]]; then
+            detect_compress_from_ext "${ext#.}"
+            size_bytes="$(r_cat | eval "$DECOMPRESS_CMD" | wc -c)"
+        else
+            size_bytes="$(stat -c%s "$img")"
+        fi
+        size_sectors=$(( (size_bytes + sector_size - 1) / sector_size ))
+        aligned_sectors=$(( (size_sectors + 2047) / 2048 * 2048 ))
+
+        data_offsets+=("$total_sectors")
+        sfdisk_lines+=$'\n'"start=${total_sectors}, size=${aligned_sectors}, type=${GPT_TYPE_LINUX}"
+        total_sectors=$(( total_sectors + aligned_sectors ))
+    done
+
+    # Backup GPT header space
+    total_sectors=$(( total_sectors + 34 ))
+    local total_bytes=$(( total_sectors * sector_size ))
+    local num_parts=$(( ${#images[@]} ))
+    [[ "$boot_mode" == "mbr" || "$boot_mode" == "hybrid" ]] && num_parts=$(( num_parts + 1 ))
+    [[ "$boot_mode" == "efi" || "$boot_mode" == "hybrid" ]] && num_parts=$(( num_parts + 1 ))
+    log "ディスクサイズ: $total_bytes bytes ($num_parts パーティション${boot_mode:+, boot: $boot_mode})"
+
+    # Create raw image
+    log "raw イメージ作成中..."
+    qemu-img create -f raw "$raw" "$total_bytes" &>/dev/null
+
+    # Create partition table
+    log "パーティションテーブル作成中..."
+    echo "$sfdisk_lines" | sfdisk "$raw" || die "sfdisk パーティションテーブル作成に失敗しました" 9
+
+    # Format ESP as FAT32 (if requested)
+    if [[ "$boot_mode" == "efi" || "$boot_mode" == "hybrid" ]]; then
+        local esp_part_num=1
+        [[ "$boot_mode" == "hybrid" ]] && esp_part_num=2
+        log "ESP パーティション ($esp_part_num) を FAT32 としてフォーマット中..."
+        local esp_dev="$TMP_DIR/esp.img"
+        local esp_start=$(( 2048 ))
+        [[ "$boot_mode" == "hybrid" ]] && esp_start=$(( 2048 + 2048 ))
+        local esp_sectors=1048576
+        local esp_offset_mib=$(( esp_start * sector_size / 1048576 ))
+        local esp_size_mib=$(( esp_sectors * sector_size / 1048576 ))
+        dd if="$raw" bs=1M skip="$esp_offset_mib" count="$esp_size_mib" of="$esp_dev" 2>/dev/null
+        mkfs.vfat -F 32 -n "EFI" "$esp_dev" || die "mkfs.vfat 失敗 (dosfstools パッケージが必要です)" 4
+        dd if="$esp_dev" of="$raw" bs=1M seek="$esp_offset_mib" count="$esp_size_mib" conv=notrunc 2>/dev/null
+        rm -f "$esp_dev"
+    fi
+
+    # Write each data partition
+    local i
+    for i in "${!images[@]}"; do
+        local img="${images[$i]}"
+        local offset_sectors="${data_offsets[$i]}"
+        local offset_bytes=$(( offset_sectors * sector_size ))
+        local ext="${img##*.}"
+
+        log "[$((i+1))/${#images[@]}] 書き込み: $img → sector $offset_sectors"
+        parse_path "$img"
+        local seek_mib=$(( offset_bytes / 1048576 ))
+        case "$ext" in
+            zst) detect_compress_from_ext zst; r_cat | zstd -d -c | dd of="$raw" bs=1M seek="$seek_mib" conv=notrunc status=progress ;;
+            xz)  detect_compress_from_ext xz;  r_cat | xz -d -c       | dd of="$raw" bs=1M seek="$seek_mib" conv=notrunc status=progress ;;
+            gz)  detect_compress_from_ext gz;  r_cat | gzip -d -c     | dd of="$raw" bs=1M seek="$seek_mib" conv=notrunc status=progress ;;
+            *)   dd if="$img" of="$raw" bs=1M seek="$seek_mib" conv=notrunc status=progress ;;
+        esac
+    done
+
+    # Convert to target format (detected from output extension)
+    local out_fmt
+    case "${output##*.}" in
+        qcow2) out_fmt="qcow2" ;;
+        vdi)   out_fmt="vdi" ;;
+        vmdk)  out_fmt="vmdk" ;;
+        raw)   out_fmt="raw" ;;
+        *)     out_fmt="qcow2" ;;
+    esac
+    mkdir -p "$(dirname "$output")"
+    if [[ "$out_fmt" == "raw" ]]; then
+        mv "$raw" "$output"
+    else
+        log "$out_fmt 変換中: $output"
+        qemu-img convert -f raw -O "$out_fmt" "$raw" "$output"
+        rm -f "$raw"
+    fi
+
+    log "完了: $output"
+    if [[ -n "$boot_mode" ]]; then
+        post_msg ""
+        post_msg "  [注意] ブートローダーのインストールが必要です:"
+        post_msg ""
+        if [[ "$boot_mode" == "mbr" || "$boot_mode" == "hybrid" ]]; then
+            post_msg "    BIOS/Legacy ブートの場合:"
+            post_msg "      1. Live USB/ISO でブート"
+            post_msg "      2. sudo mount /dev/sda2 /mnt   (root パーティション)"
+            post_msg "      3. sudo mount /dev/sda3 /mnt/boot  (boot パーティション, ある場合)"
+            post_msg "      4. sudo grub-install --root-directory=/mnt /dev/sda"
+            post_msg "      5. sudo grub-mkconfig -o /mnt/boot/grub/grub.cfg"
+        fi
+        if [[ "$boot_mode" == "efi" || "$boot_mode" == "hybrid" ]]; then
+            post_msg "    UEFI ブートの場合:"
+            post_msg "      1. Live USB/ISO で UEFI モードブート"
+            post_msg "      2. sudo mount /dev/sda3 /mnt   (root パーティション)"
+            post_msg "      3. sudo mount /dev/sda2 /mnt/boot  (boot パーティション, ある場合)"
+            post_msg "      4. sudo mount /dev/sda1 /mnt/boot/efi  (ESP)"
+            post_msg "      5. sudo grub-install --root-directory=/mnt --efi-directory=/mnt/boot/efi --bootloader-id=GRUB"
+            post_msg "      6. sudo grub-mkconfig -o /mnt/boot/grub/grub.cfg"
+        fi
+        post_msg ""
+    fi
+}
+
+# --- Shrink helper: shrink a raw filesystem image and write to target ---
+shrink_and_write() {
+    local img="$1" target="$2" size="$3"
+    local fstype
+    fstype="$(blkid -o value -s TYPE "$img" 2>/dev/null)" || die "ファイルシステム種別を判定できません: $img" 1
+
+    case "$fstype" in
+        ext2|ext3|ext4)
+            log "  fsck (ext4)..."
+            e2fsck -f -y "$img" &>/dev/null || die "e2fsck に失敗しました (ファイルシステムが破損している可能性があります)" 5
+            log "  resize2fs → $size..."
+            local size_kb
+            case "$size" in
+                *[Kk]*) size_kb=$(( ${size%[Kk]*} )) ;;
+                *[Mm]*) size_kb=$(( ${size%[Mm]*} * 1024 )) ;;
+                *[Gg]*) size_kb=$(( ${size%[Gg]*} * 1024 * 1024 )) ;;
+                *[Tt]*) size_kb=$(( ${size%[Tt]*} * 1024 * 1024 * 1024 )) ;;
+                *)      size_kb=$(( ${size} / 1024 )) ;;
+            esac
+            resize2fs "$img" "$size_kb" || die "resize2fs に失敗しました" 5
+            ;;
+        ntfs)
+            command -v ntfsresize &>/dev/null || die "ntfsresize が必要です (ntfs-3g パッケージ)" 4
+            log "  ntfsfix..."
+            ntfsfix "$img" &>/dev/null || die "ntfsfix に失敗しました" 5
+            log "  ntfsresize → $size..."
+            local size_bytes
+            case "$size" in
+                *[Kk]*) size_bytes=$(( ${size%[Kk]*} * 1024 )) ;;
+                *[Mm]*) size_bytes=$(( ${size%[Mm]*} * 1024 * 1024 )) ;;
+                *[Gg]*) size_bytes=$(( ${size%[Gg]*} * 1024 * 1024 * 1024 )) ;;
+                *[Tt]*) size_bytes=$(( ${size%[Tt]*} * 1024 * 1024 * 1024 * 1024 )) ;;
+                *)      size_bytes="$size" ;;
+            esac
+            ntfsresize --size "${size_bytes}" "$img" || die "ntfsresize に失敗しました" 5
+            ;;
+        xfs)
+            die "xfs は縮小をサポートしていません。dst パーティションは src と同じサイズ以上にする必要があります。" 1
+            ;;
+        btrfs)
+            die "btrfs の縮小は対応していません。" 1
+            ;;
+        vfat|fat32|fat)
+            die "vfat/fat32 の縮小は対応していません。" 1
+            ;;
+        *)
+            die "縮小に対応していないファイルシステム: $fstype" 1
+            ;;
+    esac
+
+    # Write to target
+    log "  書き込み: $img → $target ..."
+    local tgt_dd_flags=""
+    [[ "$target" != /dev/loop* ]] && tgt_dd_flags="oflag=direct"
+    dd if="$img" of="$target" bs=4M $tgt_dd_flags status=progress || die "shrink 後の書き込みが失敗しました" 5
+
+    # Post fsck
+    case "$fstype" in
+        ext2|ext3|ext4)
+            log "  検証: e2fsck..."
+            e2fsck -f "$target" &>/dev/null || log "  WARNING: e2fsck に問題が検出されました"
+            ;;
+    esac
+}
+
+# --- dup: direct block-level partition copy ---
+do_dup() {
+    local bs="4M" no_zero=false verify=false shrink_size=""
+    local pairs=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --bs) bs="$2"; shift 2 ;;
+            --no-zero) no_zero=true; shift ;;
+            --verify) verify=true; shift ;;
+            --shrink) shrink_size="$2"; shift 2 ;;
+            *) pairs+=("$1"); shift ;;
+        esac
+    done
+
+    [[ ${#pairs[@]} -ge 1 ]] || die "少なくとも1つの <src>:<dst> ペアを指定してください" 1
+    [[ $EUID -eq 0 ]] || die "root 権限で実行してください" 1
+
+    # Parse pairs
+    local srcs=() dsts=()
+    for pair in "${pairs[@]}"; do
+        local src="${pair%%:*}" dst="${pair##*:}"
+        [[ "$src" != "$pair" ]] || die "形式エラー: $pair （<src>:<dst> で指定）" 1
+        srcs+=("$src")
+        dsts+=("$dst")
+    done
+
+    # Pre-validation
+    echo ""
+    echo "================= コピー内容 ================="
+    local errors=0
+    local i
+    for i in "${!srcs[@]}"; do
+        local src="${srcs[$i]}" dst="${dsts[$i]}"
+        local src_info dst_info
+        # Validate source
+        if [[ ! -b "$src" ]]; then
+            printf '  [%d] %s (NOT A BLOCK DEVICE)\n' "$((i+1))" "$src"
+            errors=$((errors+1))
+            continue
+        fi
+        # Validate destination
+        if [[ ! -b "$dst" ]]; then
+            printf '  [%d] → %s (NOT A BLOCK DEVICE)\n' "$((i+1))" "$dst"
+            errors=$((errors+1))
+            continue
+        fi
+        # Check destination is not mounted
+        if findmnt -nno SOURCE "$dst" &>/dev/null; then
+            printf '  [%d] %s → %s (ERROR: dst is mounted)\n' "$((i+1))" "$src" "$dst"
+            errors=$((errors+1))
+            continue
+        fi
+        # Size check
+        local src_size dst_size
+        src_size=$(blockdev --getsize64 "$src" 2>/dev/null) || { printf '  [%d] %s (ERROR: cannot read size)\n' "$((i+1))" "$src"; errors=$((errors+1)); continue; }
+        dst_size=$(blockdev --getsize64 "$dst" 2>/dev/null) || { printf '  [%d] → %s (ERROR: cannot read size)\n' "$((i+1))" "$dst"; errors=$((errors+1)); continue; }
+        if [[ -n "$shrink_size" ]]; then
+            # Shrink mode: dst just needs to be >= shrink_size
+            local shrink_bytes
+            case "$shrink_size" in
+                *[Kk]*) shrink_bytes=$(( ${shrink_size%[Kk]*} * 1024 )) ;;
+                *[Mm]*) shrink_bytes=$(( ${shrink_size%[Mm]*} * 1024 * 1024 )) ;;
+                *[Gg]*) shrink_bytes=$(( ${shrink_size%[Gg]*} * 1024 * 1024 * 1024 )) ;;
+                *[Tt]*) shrink_bytes=$(( ${shrink_size%[Tt]*} * 1024 * 1024 * 1024 * 1024 )) ;;
+                *)      shrink_bytes="$shrink_size" ;;
+            esac
+            if (( dst_size < shrink_bytes )); then
+                printf '  [%d] %s (%s)\n' "$((i+1))" "$src" "$(numfmt --to=iec $src_size)"
+                printf '      → %s (%s)  ERROR: shrink サイズ %s が dst (%s) に収まらない\n' "$dst" "$(numfmt --to=iec $dst_size)" "$shrink_size" "$(numfmt --to=iec $dst_size)"
+                errors=$((errors+1))
+            else
+                local fstype
+                fstype=$(blkid -o value -s TYPE "$src" 2>/dev/null || echo '?')
+                case "$fstype" in
+                    xfs) printf '  [%d] %s (xfs)  ERROR: xfs は縮小非対応\n' "$((i+1))" "$src"; errors=$((errors+1)) ;;
+                    btrfs) printf '  [%d] %s (btrfs)  ERROR: btrfs の縮小は対応していません\n' "$((i+1))" "$src"; errors=$((errors+1)) ;;
+                    vfat|fat32|fat) printf '  [%d] %s (vfat)  ERROR: vfat の縮小は対応していません\n' "$((i+1))" "$src"; errors=$((errors+1)) ;;
+                    *)
+                        printf '  [%d] %s (%s, %s) --shrink %s\n' "$((i+1))" "$src" "$(numfmt --to=iec $src_size)" "$fstype" "$shrink_size"
+                        printf '      → %s (%s, unmounted)  OK\n' "$dst" "$(numfmt --to=iec $dst_size)"
+                        ;;
+                esac
+            fi
+        elif (( dst_size < src_size )); then
+            printf '  [%d] %s (%s, %s)\n' "$((i+1))" "$src" "$(numfmt --to=iec $src_size)" "$(findmnt -nno FSTYPE "$src" 2>/dev/null || echo '?')"
+            printf '      → %s (%s)  ERROR: サイズ不足 (%s < %s)\n' "$dst" "$(numfmt --to=iec $dst_size)" "$(numfmt --to=iec $dst_size)" "$(numfmt --to=iec $src_size)"
+            errors=$((errors+1))
+        else
+            local mount_info=""
+            is_mounted "$src" && mount_info=", mounted:$(findmnt -nno TARGET "$src")"
+            printf '  [%d] %s (%s, %s%s)\n' "$((i+1))" "$src" "$(numfmt --to=iec $src_size)" "$(findmnt -nno FSTYPE "$src" 2>/dev/null || echo '?')" "$mount_info"
+            printf '      → %s (%s, unmounted)  OK\n' "$dst" "$(numfmt --to=iec $dst_size)"
+        fi
+    done
+    echo "============================================="
+    echo ""
+
+    if (( errors > 0 )); then
+        die "検証エラーが $errors 件あります。コピーを実行しません。" 1
+    fi
+
+    # Confirm
+    printf 'WARNING: 転送先の全データが上書きされます。\n続行しますか？ [y/N]: '
+    local ans
+    read -r ans
+    [[ "$ans" == "y" || "$ans" == "Y" ]] || { log "キャンセルしました"; exit 1; }
+
+    # Execute each pair
+    for i in "${!srcs[@]}"; do
+        local src="${srcs[$i]}" dst="${dsts[$i]}"
+        local src_size dst_size
+        src_size=$(blockdev --getsize64 "$src")
+        dst_size=$(blockdev --getsize64 "$dst")
+
+        log "[$((i+1))/${#srcs[@]}] コピー: $src → $dst"
+
+        # Lock both devices
+        mkdir -p "$LOCK_DIR"
+        local lock_src="$LOCK_DIR/$(basename "$src").lock"
+        local lock_dst="$LOCK_DIR/$(basename "$dst").lock"
+        exec 201>"$lock_src"
+        exec 202>"$lock_dst"
+        flock -n 201 || die "$src で他の操作が実行中です" 1
+        flock -n 202 || die "$dst で他の操作が実行中です" 1
+
+        if [[ -n "$shrink_size" ]]; then
+            # Shrink mode: copy to temp file, shrink, write to dst
+            log "  モード: shrink → $shrink_size"
+            TMP_DIR="$(make_work_dir)"
+            local tmp_img="$TMP_DIR/image.raw"
+
+            if is_mounted "$src"; then
+                log "  live: COW スナップショット経由で temp にコピー..."
+                local minor cow_path
+                minor=$(elioctl get-free-minor) || die "空き minor がありません" 8
+                cow_path="$TMP_DIR/cow-$minor"
+                elioctl setup-snapshot "$src" "$cow_path" "$minor" || die "setup-snapshot 失敗" 5
+                dd if="/dev/elastio-snap$minor" of="$tmp_img" bs="$bs" status=progress \
+                    || die "dd (live → temp) に失敗しました" 5
+                elioctl destroy "$minor" || die "elioctl destroy 失敗" 7
+            else
+                log "  offline: src → temp..."
+                local src_dd_flags=""
+                [[ "$src" != /dev/loop* ]] && src_dd_flags="iflag=direct"
+                dd if="$src" of="$tmp_img" bs="$bs" $src_dd_flags status=progress \
+                    || die "dd (offline → temp) に失敗しました" 5
+            fi
+
+            shrink_and_write "$tmp_img" "$dst" "$shrink_size"
+            rm -rf "$TMP_DIR"
+        elif is_mounted "$src"; then
+            # Live mode: use COW snapshot
+            log "  モード: live (COW スナップショット使用)"
+            local minor cow_path
+            minor=$(elioctl get-free-minor) || die "空き minor がありません" 8
+            TMP_DIR="$(make_work_dir)"
+            cow_path="$TMP_DIR/cow-$minor"
+            elioctl setup-snapshot "$src" "$cow_path" "$minor" || die "setup-snapshot 失敗" 5
+            log "  dd if=/dev/elastio-snap$minor of=$dst bs=$bs ..."
+            dd if="/dev/elastio-snap$minor" of="$dst" bs="$bs" status=progress \
+                || die "dd (live copy) に失敗しました" 5
+
+            # Verify before destroy (cksum: single-stream, no process substitution)
+            local verify_failed=false
+            if [[ "$verify" == true ]]; then
+                log "  検証中 (cksum)..."
+                local count4m
+                count4m=$(( $(blockdev --getsize64 "$src" 2>/dev/null || echo 0) / 4194304 ))
+                local sum_snap sum_dst
+                sum_snap=$(dd if="/dev/elastio-snap$minor" bs=4M count=$count4m 2>/dev/null | cksum | cut -d' ' -f1,2)
+                sum_dst=$(dd if="$dst" bs=4M count=$count4m 2>/dev/null | cksum | cut -d' ' -f1,2)
+                [[ "$sum_snap" == "$sum_dst" && -n "$sum_snap" ]] || verify_failed=true
+            fi
+
+            elioctl destroy "$minor" 2>/dev/null
+            rm -rf "$TMP_DIR" 2>/dev/null
+
+            if [[ "$verify_failed" == true ]]; then
+                die "検証失敗: $src と $dst に差異があります" 9
+            fi
+            [[ "$verify" == true ]] && log "  検証 OK"
+        else
+            # Offline mode: direct dd
+            local dd_flags=""
+            # O_DIRECT not supported on loop devices
+            if [[ "$src" != /dev/loop* && "$dst" != /dev/loop* ]]; then
+                dd_flags="iflag=direct oflag=direct"
+            fi
+            log "  モード: offline (直接 dd)"
+            log "  dd if=$src of=$dst bs=$bs $dd_flags"
+            dd if="$src" of="$dst" bs="$bs" $dd_flags status=progress \
+                || die "dd に失敗しました" 5
+
+            # Verify
+            if [[ "$verify" == true ]]; then
+                local cmp_flags=""
+                [[ "$src" != /dev/loop* ]] && cmp_flags="iflag=direct"
+                log "  検証中..."
+                cmp <(dd if="$src" bs=4M $cmp_flags) \
+                    <(dd if="$dst" bs=4M) \
+                    || die "検証失敗: $src と $dst に差異があります" 9
+                log "  検証 OK"
+            fi
+        fi
+
+        # Zero-fill remaining space if dst > src
+        if (( dst_size > src_size )) && [[ "$no_zero" == false ]]; then
+            local zero_sectors=$(( (dst_size - src_size) / 512 ))
+            local zero_start_mib=$(( src_size / 1048576 ))
+            local zero_count_mib=$(( (dst_size - src_size) / 1048576 ))
+            log "  ゼロ埋め: $zero_start_mib MiB 以降 (${zero_count_mib} MiB)..."
+            dd if=/dev/zero of="$dst" bs=1M seek="$zero_start_mib" count="$zero_count_mib" oflag=direct status=progress \
+                || die "ゼロ埋めが失敗しました" 5
+        fi
+
+        sync
+        log "  完了: $dst"
+    done
+
+    sync
+    log "全 ${#srcs[@]} 件のコピーが完了しました"
+}
+
+# --- Clone (disk-level copy) ---
+do_clone() {
+    local bs="4M" no_zero=false verify=false do_grow=false
+    local src="" dst=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --bs) bs="$2"; shift 2 ;;
+            --no-zero) no_zero=true; shift ;;
+            --verify) verify=true; shift ;;
+            --grow) do_grow=true; shift ;;
+            *)
+                if [[ -z "$src" ]]; then src="$1"; shift
+                elif [[ -z "$dst" ]]; then dst="$1"; shift
+                else die "余分な引数: $1" 1
+                fi ;;
+        esac
+    done
+
+    [[ -n "$src" && -n "$dst" ]] || die "使い方: elio-backup clone [--grow] [--verify] <src_disk> <dst_disk>" 1
+    [[ $EUID -eq 0 ]] || die "root 権限で実行してください" 1
+
+    # Validate: must be whole disks (not partitions)
+    local src_type dst_type
+    src_type=$(lsblk -d -n -o TYPE "$src" 2>/dev/null)
+    dst_type=$(lsblk -d -n -o TYPE "$dst" 2>/dev/null)
+    [[ "$src_type" == "disk" ]] || die "$src はディスク全体を指定してください (現在は $src_type: ${src_type:-不明})" 3
+    [[ "$dst_type" == "disk" ]] || die "$dst はディスク全体を指定してください (現在は $dst_type: ${dst_type:-不明})" 3
+    [[ "$(realpath "$src")" != "$(realpath "$dst")" ]] || die "コピー元と転送先が同じディスクです: $src" 1
+
+    local src_size dst_size
+    src_size=$(blockdev --getsize64 "$src")
+    dst_size=$(blockdev --getsize64 "$dst")
+    local src_h dst_h
+    src_h=$(awk -v b="$src_size" 'BEGIN{printf "%.1fG", b/1073741824}')
+    dst_h=$(awk -v b="$dst_size" 'BEGIN{printf "%.1fG", b/1073741824}')
+
+    # Check dst partitions are unmounted
+    local p
+    local dst_name
+    dst_name=$(basename "$dst")
+    for p in $(lsblk -n -o NAME "$dst" 2>/dev/null); do
+        [[ "$p" == "$dst_name" ]] && continue
+        if findmnt -nno SOURCE "/dev/$p" &>/dev/null; then
+            die "/dev/$p はマウントされています。dst ディスクの全パーティションをアンマウントしてください" 3
+        fi
+    done
+
+    # Warn if dst already has partitions (exclude the disk line itself)
+    local dst_parts_info
+    local disk_name
+    disk_name=$(basename "$dst")
+    dst_parts_info=$(lsblk -n -o NAME,SIZE,FSTYPE "$dst" 2>/dev/null | grep -v "^${disk_name}[[:space:]]" || true)
+    local has_existing_parts=false
+    [[ -n "$dst_parts_info" ]] && has_existing_parts=true
+
+    echo ""
+    echo "================= ディスククローン内容 ================="
+    printf '  %s (%s) → %s (%s)\n' "$src" "$src_h" "$dst" "$dst_h"
+    [[ "$do_grow" == true ]] && printf '  --grow: dst が大きい場合、最後のパーティションを自動拡張\n'
+    if (( dst_size < src_size )); then
+        echo "  ERROR: 転送先 ($dst_h) がコピー元 ($src_h) より小さいです。"
+        echo "         クローンは失敗します。dst を src 以上のディスクにしてください。"
+        die "dst サイズが不足しています" 1
+    fi
+    if [[ "$has_existing_parts" == true ]]; then
+        echo "  WARNING: 転送先に既存パーティションがあります (上書きされます):"
+        echo "$dst_parts_info" | sed 's/^/    /'
+    fi
+    echo "========================================================="
+    echo ""
+    printf 'WARNING: 転送先ディスク %s の全データが上書きされます。\n続行しますか？ [y/N]: ' "$dst"
+    local ans
+    read -r ans
+    [[ "$ans" == "y" || "$ans" == "Y" ]] || { log "キャンセルしました"; exit 1; }
+
+    # Lock devices
+    mkdir -p "$LOCK_DIR"
+    local lock_src="$LOCK_DIR/$(basename "$src").lock"
+    local lock_dst="$LOCK_DIR/$(basename "$dst").lock"
+    exec 201>"$lock_src"
+    exec 202>"$lock_dst"
+    flock -n 201 || die "$src で他の操作が実行中です" 1
+    flock -n 202 || die "$dst で他の操作が実行中です" 1
+
+    local verified_in_loop=false
+    if is_disk_any_mounted "$src"; then
+        # Live mode: partition table + COW per partition
+        log "モード: live (COW スナップショット使用)"
+        log "  パーティションテーブルをコピー中..."
+        dd if="$src" of="$dst" bs=1M count=1 status=none || die "パーティションテーブルコピーに失敗" 5
+        # dd がカーネルのパーティションテーブル再読込をトリガーしないため明示的に再読込
+        partprobe "$dst" 2>/dev/null || blockdev --rereadpt "$dst" 2>/dev/null || true
+        sleep 2
+
+        # Get partition lists (full paths, exclude disk itself)
+        local src_disk_name
+        src_disk_name=$(basename "$src")
+        local -a src_parts=() dst_parts_arr=()
+        local line
+        while IFS= read -r line; do
+            [[ "$line" == "$src_disk_name" ]] && continue
+            src_parts+=("/dev/$line")
+        done < <(lsblk -n -o NAME "$src" 2>/dev/null)
+
+        local dst_disk_name
+        dst_disk_name=$(basename "$dst")
+        while IFS= read -r line; do
+            [[ "$line" == "$dst_disk_name" ]] && continue
+            dst_parts_arr+=("/dev/$line")
+        done < <(lsblk -n -o NAME "$dst" 2>/dev/null)
+
+        local i
+        for i in "${!src_parts[@]}"; do
+            local s_part="${src_parts[$i]}" d_part="${dst_parts_arr[$i]:-}"
+            [[ -b "$s_part" && -b "$d_part" ]] || continue
+            log "  [$((i+1))/${#src_parts[@]}] $(basename "$s_part") → $(basename "$d_part")"
+
+            local minor cow_path
+            minor=$(elioctl get-free-minor) || die "空き minor がありません" 8
+            TMP_DIR="$(make_work_dir)"
+            cow_path="$TMP_DIR/cow-$minor"
+            elioctl setup-snapshot "$s_part" "$cow_path" "$minor" || die "setup-snapshot 失敗" 5
+            dd if="/dev/elastio-snap$minor" of="$d_part" bs="$bs" status=progress \
+                || { elioctl destroy "$minor" 2>/dev/null; rm -rf "$TMP_DIR" 2>/dev/null; die "dd に失敗" 5; }
+            # per-partition verify against snapshot BEFORE destroy
+            if [[ "$verify" == true ]]; then
+                local p_cnt sum_s sum_d
+                p_cnt=$(( $(blockdev --getsize64 "$s_part") / 4194304 ))
+                sum_s=$(dd if="/dev/elastio-snap$minor" bs=4M count=$p_cnt 2>/dev/null | cksum | cut -d' ' -f1,2)
+                sum_d=$(dd if="$d_part" bs=4M count=$p_cnt 2>/dev/null | cksum | cut -d' ' -f1,2)
+                if [[ "$sum_s" != "$sum_d" || -z "$sum_s" ]]; then
+                    elioctl destroy "$minor" 2>/dev/null
+                    rm -rf "$TMP_DIR" 2>/dev/null
+                    die "検証失敗: $(basename "$s_part") と $(basename "$d_part") に差異があります" 9
+                fi
+            fi
+            elioctl destroy "$minor" || die "elioctl destroy 失敗" 7
+            rm -rf "$TMP_DIR" 2>/dev/null
+        done
+        local verified_in_loop=true
+    else
+        # Offline mode: dd whole disk
+        log "モード: offline (直接 dd)"
+        local dd_flags=""
+        dd if="$src" of="$dst" bs="$bs" $dd_flags status=progress \
+            || die "dd に失敗しました" 5
+    fi
+
+    # Verify (offline only; live verified per-partition inside the loop)
+    if [[ "$verify" == true && "$verified_in_loop" == false ]]; then
+        log "  検証中 (cksum)..."
+        local count4m
+        count4m=$(( src_size / 4194304 ))
+        local sum_src sum_dst
+        sum_src=$(dd if="$src" bs=4M count=$count4m 2>/dev/null | cksum | cut -d' ' -f1,2)
+        sum_dst=$(dd if="$dst" bs=4M count=$count4m 2>/dev/null | cksum | cut -d' ' -f1,2)
+        if [[ "$sum_src" != "$sum_dst" || -z "$sum_src" ]]; then
+            die "検証失敗: $src と $dst に差異があります" 9
+        fi
+        log "  検証 OK"
+    fi
+
+    # Grow last partition if requested and dst is larger
+    if [[ "$do_grow" == true && $dst_size -gt $src_size ]]; then
+        grow_last_partition "$dst"
+    fi
+
+    sync
+    log "完了: $src → $dst"
+}
+
+is_disk_any_mounted() {
+    local disk="$1"
+    local disk_name
+    disk_name=$(basename "$disk")
+    local p
+    for p in $(lsblk -n -o NAME "$disk" 2>/dev/null); do
+        [[ "$p" == "$disk_name" ]] && continue
+        findmnt -nno SOURCE "/dev/$p" &>/dev/null && return 0
+    done
+    return 1
+}
+
+grow_last_partition() {
+    local disk="$1"
+    local disk_name
+    disk_name=$(basename "$disk")
+    local -a parts=()
+    local line
+    while IFS= read -r line; do
+        [[ "$line" == "$disk_name" ]] && continue
+        parts+=("/dev/$line")
+    done < <(lsblk -n -o NAME "$disk" 2>/dev/null)
+    local last_part="${parts[-1]:-}"
+    [[ -n "$last_part" && -b "$last_part" ]] || return 0
+
+    local part_num
+    part_num=$(basename "$last_part" | grep -oP '\d+$')
+    [[ -n "$part_num" ]] || return 0
+
+    log "  --grow: $last_part をディスク末尾まで拡張中..."
+    command -v growpart &>/dev/null || { log "  WARNING: growpart が見つからないためスキップします (cloud-guest-utils)"; return 0; }
+    growpart "$disk" "$part_num" || { log "  WARNING: growpart に失敗しました"; return 0; }
+
+    # GPT バックアップヘッダをディスク末尾へ移動 (clone 時は旧サイズ位置に残るため)
+    if command -v sgdisk &>/dev/null; then
+        sgdisk -e "$disk" &>/dev/null || log "  WARNING: GPT バックアップヘッダの移動に失敗しました"
+    fi
+
+    local fstype
+    fstype=$(blkid -o value -s TYPE "$last_part" 2>/dev/null)
+    case "$fstype" in
+        ext2|ext3|ext4)
+            log "  resize2fs $last_part..."
+            resize2fs "$last_part" || log "  WARNING: resize2fs に失敗しました"
+            ;;
+        xfs)
+            log "  xfs_growfs $last_part..."
+            local mnt
+            mnt=$(mktemp -d /tmp/elio-grow.XXXXXX)
+            mount "$last_part" "$mnt" 2>/dev/null
+            xfs_growfs "$mnt" &>/dev/null || log "  WARNING: xfs_growfs に失敗しました"
+            umount "$mnt" 2>/dev/null
+            rmdir "$mnt" 2>/dev/null
+            ;;
+        ntfs)
+            log "  ntfsresize $last_part..."
+            ntfsresize --force "$last_part" &>/dev/null || log "  WARNING: ntfsresize に失敗しました"
+            ;;
+        *)
+            log "  $fstype: ファイルシステム拡張をスキップ"
+            ;;
+    esac
+    log "  拡張完了"
+}
+
+# --- GUI (zenity) ---
+check_zenity() {
+    command -v zenity &>/dev/null || die "zenity が必要です (zenity パッケージをインストールしてください)" 4
+    [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || die "GUI 環境 (X11/Wayland) が検出されません" 4
+}
+
+GUI_LAST_DIR=""
+
+gui_init() {
+    TMP_DIR="$(mktemp -d /tmp/elio-backup-gui.XXXXXX)"
+    # Generate SSH askpass script
+    local askpass="$TMP_DIR/askpass.sh"
+    cat > "$askpass" << 'EOF'
+#!/bin/bash
+zenity --entry --hide-text --title="elio-backup" --text="$1"
+EOF
+    chmod +x "$askpass"
+    export SSH_ASKPASS="$askpass"
+    export SSH_ASKPASS_REQUIRE="force"
+    GUI_LAST_DIR="$HOME"
+}
+
+gui_save_dir() {
+    GUI_LAST_DIR="$1"
+}
+
+gui_list_partitions() {
+    # Output: "NAME<TAB>SIZE<TAB>FSTYPE<TAB>MOUNT" — partitions only
+    local dev size fstype mount
+    for dev in /dev/sd[a-z][0-9] /dev/sd[a-z][0-9][0-9] \
+               /dev/vd[a-z][0-9] /dev/vd[a-z][0-9][0-9] \
+               /dev/xvd[a-z][0-9] /dev/xvd[a-z][0-9][0-9] \
+               /dev/nvme[0-9]n[0-9]p[0-9] /dev/nvme[0-9]n[0-9]p[0-9][0-9]; do
+        [[ -b "$dev" ]] || continue
+        size="$(blockdev --getsize64 "$dev" 2>/dev/null)"
+        size="${size:+$(awk -v b="$size" 'BEGIN{printf "%.1fG", b/1073741824}')}"
+        fstype="$(blkid -o value -s TYPE "$dev" 2>/dev/null)"
+        mount="$(findmnt -nno TARGET "$dev" 2>/dev/null)"
+        printf "%s\t%s\t%s\t%s\n" "$dev" "${size:--}" "${fstype:--}" "${mount:--}"
+    done
+}
+
+gui_list_disks() {
+    # Output: "NAME<TAB>SIZE<TAB>MODEL" — whole disks only
+    local dev size model
+    for dev in /dev/sd[a-z] /dev/vd[a-z] /dev/xvd[a-z] /dev/nvme[0-9]n[0-9]; do
+        [[ -b "$dev" ]] || continue
+        size="$(blockdev --getsize64 "$dev" 2>/dev/null)"
+        size="${size:+$(awk -v b="$size" 'BEGIN{printf "%.1fG", b/1073741824}')}"
+        model="$(lsblk -d -n -o MODEL "$dev" 2>/dev/null | sed 's/^ *//' | cut -c1-25)"
+        printf "%s\t%s\t%s\n" "$dev" "${size:--}" "${model:--}"
+    done
+}
+
+gui_select_action() {
+    zenity --list \
+        --title="elio-backup" \
+        --text="操作を選択してください" \
+        --column="操作" --column="説明" \
+        --hide-header \
+        "バックアップ" "ブロックデバイスをバックアップ" \
+        "リストア" "バックアップをブロックデバイスにリストア" \
+        "ディスククローン" "ディスク全体を複製 (パーティションテーブル + 全パーティション)" \
+        "パーティションコピー" "パーティション 1 つを別デバイスに直接コピー" \
+        "ディスクエクスポート" "パーティションイメージをディスクイメージに統合 (VM 用)" \
+        --width=700 --height=350 2>/dev/null
+}
+
+gui_select_bdev() {
+    local title="${1:-パーティションを選択}"
+    local parts
+    parts="$(gui_list_partitions)"
+    [[ -n "$parts" ]] || { gui_error "パーティションが見つかりません"; return 1; }
+    local -a args=()
+    while IFS=$'\t' read -r dev size fstype mount; do
+        args+=("$dev" "${size:--}" "${fstype:--}" "${mount:--}")
+    done <<< "$parts"
+    zenity --list \
+        --title="elio-backup" \
+        --text="$title" \
+        --column="デバイス" --column="サイズ" --column="FS" --column="マウント" \
+        --hide-header --width=600 --height=400 \
+        "${args[@]}" 2>/dev/null | awk -F'\t' '{print $1}'
+}
+
+gui_select_disk() {
+    local title="${1:-ディスクを選択}"
+    local exclude="${2:-}"
+    local disks
+    disks="$(gui_list_disks)"
+    [[ -n "$disks" ]] || { gui_error "ディスクが見つかりません"; return 1; }
+    local -a args=()
+    while IFS=$'\t' read -r dev size model; do
+        [[ "$dev" == "$exclude" ]] && continue
+        args+=("$dev" "$size" "${model:--}")
+    done <<< "$disks"
+    [[ ${#args[@]} -ge 3 ]] || { gui_error "エラー" "選択可能なディスクがありません"; return 1; }
+    zenity --list \
+        --title="elio-backup" \
+        --text="$title" \
+        --column="デバイス" --column="サイズ" --column="モデル" \
+        --hide-header --width=600 --height=300 \
+        "${args[@]}" 2>/dev/null | awk -F'\t' '{print $1}'
+}
+
+gui_select_image() {
+    local multiple="${1:-false}"
+    local args=(--file-selection --title=elio-backup)
+    [[ "$multiple" == "true" ]] && args+=(--multiple)
+    zenity "${args[@]}" --separator=$'\n' 2>/dev/null
+}
+
+gui_entry() {
+    local title="${1:-elio-backup}"
+    local text="${2:-入力してください}"
+    zenity --entry --title="$title" --text="$text" --width=500 --height=150 2>/dev/null
+}
+
+gui_question() {
+    local title="${1:-elio-backup}"
+    local text="${2:-続行しますか？}"
+    zenity --question --title="$title" --text="$text" --ok-label="はい" --cancel-label="いいえ" --width=500 --height=200 2>/dev/null
+}
+
+gui_info() {
+    local title="${1:-elio-backup}"
+    local text="${2:-}"
+    zenity --info --title="$title" --text="$text" --width=600 --height=300 2>/dev/null
+}
+
+gui_error() {
+    local title="${1:-elio-backup エラー}"
+    local text="${2:-}"
+    zenity --error --title="$title" --text="$text" --width=600 --height=300 2>/dev/null
+}
+
+gui_progress_start() {
+    local title="${1:-elio-backup}"
+    local text="${2:-実行中...}"
+    zenity --progress --pulsate --title="$title" --text="$text" < /dev/null &
+    PROGRESS_PID=$!
+}
+
+gui_progress_stop() {
+    if [[ -n "${PROGRESS_PID:-}" ]]; then
+        set +e
+        kill "$PROGRESS_PID" 2>/dev/null
+        wait "$PROGRESS_PID" 2>/dev/null
+        set -e
+        PROGRESS_PID=""
+    fi
+}
+
+gui_show_post_msg() {
+    if [[ -n "${ELIO_POST_MSG_FILE:-}" && -s "${ELIO_POST_MSG_FILE}" ]]; then
+        local content
+        content="$(cat "$ELIO_POST_MSG_FILE")"
+        [[ -n "$content" ]] && gui_info "elio-backup - 後続手順" "$content"
+        rm -f "$ELIO_POST_MSG_FILE"
+    fi
+}
+
+do_gui() {
+    check_zenity
+    gui_init
+    detect_compress
+
+    # Select action
+    local action
+    action="$(gui_select_action)" || exit 1
+    [[ -n "$action" ]] || exit 1
+
+    case "$action" in
+        "バックアップ")
+            gui_do_backup ;;
+        "リストア")
+            gui_do_restore ;;
+        "ディスククローン")
+            gui_do_clone ;;
+        "パーティションコピー")
+            gui_do_dup ;;
+        "ディスクエクスポート")
+            gui_do_todisk ;;
+    esac
+
+    gui_progress_stop
+    rm -rf "$TMP_DIR"
+}
+
+gui_do_backup() {
+    # Select block device
+    local bdev
+    bdev="$(gui_select_bdev "バックアップするパーティションを選択")"
+    [[ -n "$bdev" ]] || { gui_error "デバイスが選択されませんでした"; return 1; }
+
+    # Select destination type
+    local dest_type
+    dest_type="$(zenity --list \
+        --title="elio-backup" \
+        --text="バックアップ先を選択" \
+        --column="種類" --column="説明" \
+        --hide-header \
+        "local" "ローカル保存" \
+        "ssh" "SSH 経由で remote 保存" \
+        "ftp" "FTP/FTPS サーバーに保存" 2>/dev/null)"
+    [[ -n "$dest_type" ]] || { gui_error "キャンセルされました"; return 1; }
+
+    local image_path=""
+    if [[ "$dest_type" == "local" ]]; then
+        image_path="$(zenity --file-selection --save --title="バックアップ保存先" \
+            --filename="${GUI_LAST_DIR}/$(basename "$bdev").img" 2>/dev/null)"
+        [[ -n "$image_path" ]] || { gui_error "保存先が選択されませんでした"; return 1; }
+        gui_save_dir "$(dirname "$image_path")"
+        for ext in .zst .xz .gz; do
+            image_path="${image_path%$ext}"
+        done
+    elif [[ "$dest_type" == "ssh" ]]; then
+        local host rpath
+        host="$(gui_entry "elio-backup" "SSH host (user@host または host) を入力")"
+        [[ -n "$host" ]] || { gui_error "host が入力されませんでした"; return 1; }
+        rpath="$(gui_entry "elio-backup" "remote 上の保存パス (絶対パス: /backups/$(basename "$bdev").img)")"
+        [[ -n "$rpath" ]] || { gui_error "パスが入力されませんでした"; return 1; }
+        [[ "$rpath" != /* ]] && rpath="/$rpath"
+        image_path="${host}:${rpath}"
+    else
+        # FTP/FTPS
+        local proto host user rpath
+        proto="$(zenity --list \
+            --title="elio-backup" \
+            --text="FTP プロトコル" \
+            --column="プロトコル" --column="説明" \
+            --hide-header \
+            "ftp" "FTP (平文)" \
+            "ftps" "FTPS (TLS 暗号化)" 2>/dev/null)"
+        [[ -n "$proto" ]] || { gui_error "キャンセルされました"; return 1; }
+        host="$(gui_entry "elio-backup" "FTP host を入力 (例: ftp.example.com)")"
+        [[ -n "$host" ]] || { gui_error "host が入力されませんでした"; return 1; }
+        local port
+        port="$(gui_entry "elio-backup" "ポート番号 (空欄でデフォルト: ftp=21, ftps=990)")"
+        user="$(gui_entry "elio-backup" "ユーザー名 (netrc に登録済みの場合空欄可)")"
+        rpath="$(gui_entry "elio-backup" "FTP 上の保存パス (絶対パス: /backups/$(basename "$bdev").img)")"
+        [[ -n "$rpath" ]] || { gui_error "パスが入力されませんでした"; return 1; }
+        [[ "$rpath" != /* ]] && rpath="/$rpath"
+        # Build URL
+        local user_part=""
+        [[ -n "$user" ]] && user_part="${user}@"
+        local port_part=""
+        [[ -n "$port" ]] && port_part=":${port}"
+        image_path="${proto}://${user_part}${host}${port_part}${rpath}"
+        FTP_USER="${user:-}"
+    fi
+
+    # Initialize BACKEND, REMOTE, RPATH, FTP_URL etc from the image path
+    parse_path "$image_path"
+
+    # Connection check
+    case "$BACKEND" in
+        ssh) log "SSH 接続確認: $REMOTE ..."; ssh_check "$REMOTE" ;;
+        ftp)
+            # Prompt for password via zenity if not in netrc
+            if [[ -z "$FTP_PASS" ]]; then
+                FTP_PASS="$(zenity --entry --hide-text --title="elio-backup" \
+                    --text="FTP パスワード ($FTP_URL${FTP_USER:+ として ${FTP_USER}})" 2>/dev/null)"
+            fi
+            ftp_check ;;
+    esac
+
+    # Execute (subshell so that die/exit doesn't kill the GUI)
+    ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"
+    gui_progress_start "バックアップ中" "バックアップを実行しています..."
+    local rc=0
+    ( do_backup "$bdev" "$image_path" ) || rc=$?
+    gui_progress_stop
+
+    if [[ $rc -eq 0 ]]; then
+        gui_info "elio-backup" "バックアップが完了しました:\n$image_path"
+        gui_show_post_msg
+    else
+        gui_error "elio-backup エラー" "バックアップに失敗しました (exit $rc):\n$image_path"
+        return 1
+    fi
+    ELIO_POST_MSG_FILE=""
+}
+
+gui_do_restore() {
+    gui_info "elio-backup - リストア" \
+        "バックアップイメージをブロックデバイスに書き戻します。
+
+手順:
+ 1. リストアするイメージファイルを選択
+ 2. リストア先のブロックデバイスを選択
+ 3. 複数ある場合は繰り返し追加
+
+WARNING: 対象デバイスの全データが上書きされます。"
+
+    local images=() bdevs=()
+    local add=true
+
+    while [[ "$add" == "true" ]]; do
+        # Select image source type
+        local src_type
+        src_type="$(zenity --list \
+            --title="elio-backup" \
+            --text="イメージの場所" \
+            --column="種類" --column="説明" \
+            --hide-header \
+            "local" "ローカルファイルを選択" \
+            "remote" "SSH / FTP / FTPS URL を入力" 2>/dev/null)"
+        [[ -n "$src_type" ]] || break
+
+        local img
+        if [[ "$src_type" == "local" ]]; then
+            img="$(zenity --file-selection --title="イメージファイルを選択" \
+                --filename="$GUI_LAST_DIR" 2>/dev/null)"
+            [[ -n "$img" ]] || { [[ ${#images[@]} -eq 0 ]] && { gui_error "イメージが選択されませんでした"; return 1; }; break; }
+            gui_save_dir "$(dirname "$img")"
+        else
+            img="$(gui_entry "elio-backup" "イメージパスを入力:\n  SSH: user@host:/backups/sda1.img.zst\n  FTP: ftp://host/backups/sda1.img.zst\n  FTPS: ftps://host/backups/sda1.img.zst")"
+            [[ -n "$img" ]] || break
+            # FTP: prompt for password if needed
+            if [[ "$img" == ftp://* || "$img" == ftps://* ]]; then
+                FTP_PASS="$(zenity --entry --hide-text --title="elio-backup" \
+                    --text="FTP パスワード ($(echo "$img" | sed 's|.*//||;s|/.*||'))" 2>/dev/null)"
+            fi
+        fi
+
+        # Select target bdev
+        local bdev
+        bdev="$(gui_select_bdev "リストア先パーティションを選択: $(basename "$img")")"
+        [[ -n "$bdev" ]] || break
+
+        images+=("$img")
+        bdevs+=("$bdev")
+
+        # Ask to add another
+        [[ ${#images[@]} -ge 1 ]] && add="$(gui_question "elio-backup" "もう 1 つ追加しますか？" && echo true || echo false)"
+    done
+
+    # Show summary
+    local summary=""
+    local i
+    for i in "${!images[@]}"; do
+        summary+="$((i+1)). ${images[$i]} → ${bdevs[$i]}\n"
+    done
+
+    gui_info "リストア内容" "$(echo -e "$summary")"
+
+    # Confirm
+    gui_question "elio-backup" "上記パーティションの全データが上書きされます。\n続行しますか？" || { gui_info "elio-backup" "キャンセルされました"; return 1; }
+
+    # Optional: shrink size
+    local shrink_size=""
+    local do_shrink
+    do_shrink="$(gui_question "elio-backup" "ファイルシステムを縮小しますか？\n(小さいディスクにリストアする場合)" && echo true || echo false)"
+    if [[ "$do_shrink" == "true" ]]; then
+        shrink_size="$(gui_entry "elio-backup" "縮小サイズを入力 (例: 500G, 200G)\n対応: ext4, NTFS (xfs/btrfs 不可)")"
+        [[ -n "$shrink_size" ]] || { gui_error "縮小サイズが入力されませんでした"; return 1; }
+    fi
+
+    # Execute (subshell so that die/exit doesn't kill the GUI)
+    ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"
+    local rc=0
+    local rargs=()
+    [[ -n "$shrink_size" ]] && rargs+=(--shrink "$shrink_size")
+    for i in "${!images[@]}"; do
+        gui_progress_start "リストア中" "[$((i+1))/${#images[@]}] ${images[$i]} → ${bdevs[$i]}"
+        ( echo y | do_restore "${rargs[@]}" "${images[$i]}:${bdevs[$i]}" ) || rc=$?
+        gui_progress_stop
+        [[ $rc -ne 0 ]] && { gui_error "elio-backup エラー" "リストアに失敗しました (exit $rc):\n${images[$i]} → ${bdevs[$i]}"; return 1; }
+    done
+
+    gui_info "elio-backup" "全 ${#images[@]} 件のリストアが完了しました"
+    gui_show_post_msg
+    ELIO_POST_MSG_FILE=""
+}
+
+gui_do_clone() {
+    gui_info "elio-backup - ディスククローン" \
+        "ディスク全体 (パーティションテーブル + 全パーティション) を
+別ディスクに複製します。
+
+ソースがマウント中の場合は COW スナップショットを使用して
+一貫性を保ったコピーを行います。
+
+WARNING: 転送先ディスクの全データが上書きされます。"
+
+    local src dst
+    src="$(gui_select_disk "コピー元ディスクを選択")"
+    [[ -n "$src" ]] || return 1
+
+    dst="$(gui_select_disk "転送先ディスクを選択" "$src")"
+    [[ -n "$dst" ]] || return 1
+    local dst_type
+    dst_type=$(lsblk -d -n -o TYPE "$dst" 2>/dev/null || true)
+    [[ "$dst_type" == "disk" ]] || { gui_error "エラー" "$dst はディスク全体を指定してください (現在は $dst_type)"; return 1; }
+
+    local src_size dst_size
+    src_size=$(blockdev --getsize64 "$src" 2>/dev/null || echo 0)
+    dst_size=$(blockdev --getsize64 "$dst" 2>/dev/null || echo 0)
+    local src_h dst_h
+    src_h=$(awk -v b="$src_size" 'BEGIN{printf "%.1fG", b/1073741824}')
+    dst_h=$(awk -v b="$dst_size" 'BEGIN{printf "%.1fG", b/1073741824}')
+
+    # Unmount dst partitions if auto-mounted
+    local p
+    local dst_disk_name
+    dst_disk_name=$(basename "$dst")
+    local dst_parts
+    dst_parts=$(lsblk -n -o NAME "$dst" 2>/dev/null || true)
+    for p in $dst_parts; do
+        [[ "$p" == "$dst_disk_name" ]] && continue
+        findmnt -nno SOURCE "/dev/$p" &>/dev/null && umount "/dev/$p" 2>/dev/null || true
+    done
+    # Verify all unmounted
+    dst_parts=$(lsblk -n -o NAME "$dst" 2>/dev/null || true)
+    for p in $dst_parts; do
+        [[ "$p" == "$dst_disk_name" ]] && continue
+        if findmnt -nno SOURCE "/dev/$p" &>/dev/null; then
+            gui_error "エラー" "/dev/$p がマウントされており、アンマウントに失敗しました。\n手動でアンマウントしてください。"
+            return 1
+        fi
+    done
+
+    # Size check: dst must be >= src
+    if (( dst_size < src_size )); then
+        gui_error "エラー" "転送先 ($dst_h) がコピー元 ($src_h) より小さいです。\ndst を src 以上のディスクにしてください。"
+        return 1
+    fi
+
+    # Options
+    local opts=""
+    local grow_flag="--untick"
+    (( dst_size > src_size )) && grow_flag="--tick"
+    opts="$(zenity --checklist \
+        --title="elio-backup" \
+        --text="オプション" \
+        --column="" --column="オプション" \
+        --hide-header --width=500 --height=200 \
+        $grow_flag "--grow  最後のパーティションを自動拡張 (dst > src 時)" \
+        --untick "--verify  コピー後に cksum で検証" 2>/dev/null || true)"
+    local args=()
+    [[ "$opts" == *"--grow"* ]] && args+=(--grow)
+    [[ "$opts" == *"--verify"* ]] && args+=(--verify)
+
+    local clone_info="$src ($src_h) → $dst ($dst_h)\n${args[*]:-}"
+    local dst_parts_info
+    local disk_name
+    disk_name=$(basename "$dst")
+    dst_parts_info=$(lsblk -n -o NAME,SIZE,FSTYPE "$dst" 2>/dev/null | grep -v "^${disk_name}[[:space:]]" || true)
+    if [[ -n "$dst_parts_info" ]]; then
+        clone_info+=$'\n'"WARNING: 転送先に既存パーティションがあります:"
+        clone_info+=$'\n'"$(echo "$dst_parts_info" | sed 's/^/  /')"
+    fi
+    gui_info "クローン内容" "$clone_info"
+    gui_question "elio-backup" "転送先ディスクの全データが上書きされます。\n続行しますか？" || return 1
+
+    gui_progress_start "ディスククローン中..."
+    local rc=0
+    ( echo y | do_clone "${args[@]}" "$src" "$dst" ) || rc=$?
+    gui_progress_stop
+
+    if (( rc != 0 )); then
+        gui_error "エラー" "クローンに失敗しました (exit $rc)"
+        return 1
+    fi
+    gui_info "elio-backup" "ディスククローンが完了しました。"
+}
+
+gui_do_dup() {
+    gui_info "elio-backup - パーティションコピー" \
+        "パーティションを別のブロックデバイスに直接コピーします。
+
+手順:
+ 1. コピー元のパーティションを選択
+ 2. 転送先のパーティションを選択
+ 3. 複数ある場合は繰り返し追加
+
+コピー元がマウント中の場合は COW スナップショットを使用して
+一貫性を保ったコピーを行います。
+
+WARNING: 転送先の全データが上書きされます。"
+
+    local srcs=() dsts=()
+    local add=true
+
+    while [[ "$add" == "true" ]]; do
+        # Select source
+        local src
+        src="$(gui_select_bdev "コピー元パーティションを選択")"
+        [[ -n "$src" ]] || break
+
+        # Select destination
+        local dst
+        dst="$(gui_select_bdev "転送先パーティションを選択: $src")"
+        [[ -n "$dst" ]] || break
+
+        # Size pre-check
+        local src_size dst_size
+        src_size=$(blockdev --getsize64 "$src" 2>/dev/null || echo 0)
+        dst_size=$(blockdev --getsize64 "$dst" 2>/dev/null || echo 0)
+        local src_h="$(numfmt --to=iec "$src_size" 2>/dev/null || echo '?')"
+        local dst_h="$(numfmt --to=iec "$dst_size" 2>/dev/null || echo '?')"
+
+        # Size check deferred until after shrink option is chosen
+        if (( dst_size < src_size )); then
+            local fstype_chk
+            fstype_chk=$(blkid -o value -s TYPE "$src" 2>/dev/null || echo '?')
+            case "$fstype_chk" in
+                xfs) gui_error "エラー" "$src は xfs です。xfs は縮小非対応です。\ndst は src 以上 ($src_h) である必要があります。"; return 1 ;;
+                btrfs) gui_error "エラー" "$src は btrfs です。btrfs の縮小は対応していません。"; return 1 ;;
+            esac
+            # Allow: user might choose shrink
+            gui_info "サイズ通知" "転送先 $dst ($dst_h) はコピー元 $src ($src_h) より小さいです。\n縮小サイズを指定する必要があります。"
+        fi
+
+        if findmnt -nno SOURCE "$dst" &>/dev/null; then
+            gui_error "エラー" "$dst はマウントされています。先にアンマウントしてください。"
+            return 1
+        fi
+
+        srcs+=("$src")
+        dsts+=("$dst")
+
+        # Ask to add another
+        [[ ${#srcs[@]} -ge 1 ]] && add="$(gui_question "elio-backup" "もう 1 つ追加しますか？" && echo true || echo false)"
+    done
+
+    [[ ${#srcs[@]} -ge 1 ]] || { gui_info "elio-backup" "ペアが選択されませんでした"; return 1; }
+
+    # Show summary
+    local summary=""
+    local i
+    for i in "${!srcs[@]}"; do
+        local s_sz d_sz
+        s_sz=$(blockdev --getsize64 "${srcs[$i]}" 2>/dev/null)
+        d_sz=$(blockdev --getsize64 "${dsts[$i]}" 2>/dev/null)
+        summary+="$((i+1)). ${srcs[$i]} ($(numfmt --to=iec $s_sz)) → ${dsts[$i]} ($(numfmt --to=iec $d_sz))\n"
+    done
+    gui_info "コピー内容" "$(echo -e "$summary")"
+
+    # Confirm
+    gui_question "elio-backup" "転送先の全データが上書きされます。\n続行しますか？" || { gui_info "elio-backup" "キャンセルされました"; return 1; }
+
+    # Options
+    local do_verify=false do_no_zero=false shrink_size=""
+    local opts
+    opts="$(zenity --checklist \
+        --title="elio-backup" \
+        --text="オプション" \
+        --column="" --column="オプション" \
+        --hide-header --width=500 --height=250 \
+        TRUE "コピー後検証 (--verify)" \
+        FALSE "ゼロ埋めしない (--no-zero)" \
+        FALSE "ファイルシステムを縮小 (--shrink)" 2>/dev/null || true)"
+    [[ "$opts" == *--verify* ]] && do_verify=true
+    [[ "$opts" == *--no-zero* ]] && do_no_zero=true
+    if [[ "$opts" == *--shrink* ]]; then
+        shrink_size="$(gui_entry "elio-backup" "縮小サイズを入力 (例: 500G, 200G)\n対応: ext4, NTFS (xfs/btrfs 不可)")"
+        [[ -n "$shrink_size" ]] || { gui_error "縮小サイズが入力されませんでした"; return 1; }
+    fi
+
+    # Build args
+    local args=()
+    [[ "$do_verify" == true ]] && args+=(--verify)
+    [[ "$do_no_zero" == true ]] && args+=(--no-zero)
+    [[ -n "$shrink_size" ]] && args+=(--shrink "$shrink_size")
+    local pairs=()
+    for i in "${!srcs[@]}"; do
+        pairs+=("${srcs[$i]}:${dsts[$i]}")
+    done
+
+    # Execute
+    ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"
+    gui_progress_start "パーティションコピー中" "${#srcs[@]} ペアのコピーを実行しています..."
+    local rc=0
+    ( echo y | do_dup "${args[@]}" "${pairs[@]}" ) || rc=$?
+    gui_progress_stop
+
+    if [[ $rc -eq 0 ]]; then
+        gui_info "elio-backup" "パーティションコピーが完了しました"
+        gui_show_post_msg
+    else
+        gui_error "elio-backup エラー" "パーティションコピーに失敗しました (exit $rc)"
+        return 1
+    fi
+    ELIO_POST_MSG_FILE=""
+}
+
+gui_do_todisk() {
+    gui_info "elio-backup - ディスクエクスポート" \
+        "パーティションイメージを GPT パーティションテーブル付きの
+ディスクイメージ（qcow2 / vdi / vmdk / raw）に統合します。
+
+手順:
+ 1. パーティションイメージを選択（複数可）
+ 2. 出力ファイルの保存先を選択
+ 3. ブートパーティションのモードを選択
+
+作成後、ブートローダーのインストール (grub-install) は別途必要です。"
+
+    # Select multiple images
+    local images_raw
+    images_raw="$(zenity --file-selection --multiple --title="パーティションイメージを選択" \
+        --filename="$GUI_LAST_DIR" --separator=$'\n' 2>/dev/null)"
+    [[ -n "$images_raw" ]] || { gui_error "イメージが選択されませんでした"; return 1; }
+
+    local images=()
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && images+=("$line")
+    done <<< "$images_raw"
+    [[ ${#images[@]} -ge 1 ]] || { gui_error "イメージが選択されませんでした"; return 1; }
+    gui_save_dir "$(dirname "${images[0]}")"
+
+    # Select output format
+    local out_fmt
+    out_fmt="$(zenity --list \
+        --title="elio-backup" \
+        --text="出力形式を選択してください" \
+        --column="形式" --column="説明" \
+        --hide-header \
+        "qcow2" "QEMU / KVM (推奨)" \
+        "vdi" "VirtualBox" \
+        "vmdk" "VMware" \
+        "raw" "Raw (未圧縮)" 2>/dev/null)"
+    [[ -n "$out_fmt" ]] || { gui_error "キャンセルされました"; return 1; }
+
+    # Select output path
+    local output
+    output="$(zenity --file-selection --save --title="出力ファイル" \
+        --filename="${GUI_LAST_DIR}/disk.$out_fmt" 2>/dev/null)"
+    [[ -n "$output" ]] || { gui_error "出力パスが選択されませんでした"; return 1; }
+    gui_save_dir "$(dirname "$output")"
+    # Override extension with selected format
+    output="${output%.*}.$out_fmt"
+
+    # Select boot mode
+    local boot_mode
+    boot_mode="$(zenity --list \
+        --title="elio-backup" \
+        --text="ブートパーティション" \
+        --column="モード" --column="説明" \
+        --hide-header \
+        "なし" "ブートパーティションなし" \
+        "mbr" "BIOS Boot Partition (1MiB) - Legacy ブート" \
+        "efi" "EFI System Partition (512MB) - UEFI ブート" \
+        "hybrid" "BIOS + UEFI 両対応" 2>/dev/null)"
+    [[ -n "$boot_mode" ]] || { gui_error "キャンセルされました"; return 1; }
+    [[ "$boot_mode" != "なし" ]] && boot_mode="$boot_mode" || boot_mode=""
+
+    # Execute (subshell so that die/exit doesn't kill the GUI)
+    ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"
+    gui_progress_start "ディスクエクスポート中" "パーティション統合を実行しています..."
+    local rc=0
+    local args=()
+    [[ -n "$boot_mode" ]] && args+=(--boot "$boot_mode")
+    ( do_export -o "$output" "${args[@]}" "${images[@]}" ) || rc=$?
+    gui_progress_stop
+
+    if [[ $rc -eq 0 ]]; then
+        gui_info "elio-backup" "ディスクイメージが作成されました:\n$output"
+        gui_show_post_msg
+    else
+        gui_error "elio-backup エラー" "ディスクエクスポートに失敗しました (exit $rc):\n$output"
+        return 1
+    fi
+    ELIO_POST_MSG_FILE=""
+}
+
+# --- Main ---
+main() {
+    # Pre-scan for global options anywhere in arguments
+    local args=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -p|-P) SSH_PORT="$2"; shift 2 ;;
+            -p?*)  SSH_PORT="${1#-p}"; shift ;;
+            -P?*)  SSH_PORT="${1#-P}"; shift ;;
+            -i)    SSH_IDENTITY="$2"; shift 2 ;;
+            -i*)   SSH_IDENTITY="${1#-i}"; shift ;;
+            -C)    COW_DIR="$2"; shift 2 ;;
+            -C*)   COW_DIR="${1#-C}"; shift ;;
+            *)     args+=("$1"); shift ;;
+        esac
+    done
+    set -- "${args[@]}"
+
+    if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" || "$1" == "help" ]]; then
+        usage
+        exit 0
+    fi
+
+    if [[ "$1" == "gui" ]]; then
+        [[ $# -eq 1 ]] || die "gui サブコマンドは引数を取りません" 1
+        do_gui
+    elif [[ "$1" == "restore" ]]; then
+        [[ $# -ge 2 ]] || { usage >&2; exit 1; }
+        do_restore "${@:2}"
+    elif [[ "$1" == "export" ]]; then
+        [[ $# -ge 3 ]] || { usage >&2; exit 1; }
+        do_export "${@:2}"
+    elif [[ "$1" == "dup" ]]; then
+        [[ $# -ge 2 ]] || { usage >&2; exit 1; }
+        do_dup "${@:2}"
+    elif [[ "$1" == "clone" ]]; then
+        [[ $# -ge 2 ]] || { usage >&2; exit 1; }
+        do_clone "${@:2}"
+    else
+        [[ $# -eq 2 ]] || { usage >&2; exit 1; }
+        do_backup "$1" "$2"
+    fi
+}
+
+main "$@"
