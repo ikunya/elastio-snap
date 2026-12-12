@@ -141,6 +141,51 @@ def human_size(nbytes):
     return f"{val:.1f}TiB"
 
 
+_ICON_FOR = {
+    Gtk.MessageType.ERROR: "dialog-error",
+    Gtk.MessageType.WARNING: "dialog-warning",
+    Gtk.MessageType.INFO: "dialog-information",
+    Gtk.MessageType.QUESTION: "dialog-question",
+}
+
+
+def text_dialog(title, body, command=None, mtype=Gtk.MessageType.INFO, transient=None):
+    """Modal dialog whose text (and optional monospace command) are selectable
+    so the user can copy them. Returns False if no display is available."""
+    try:
+        ok, _ = Gtk.init_check(None)
+    except Exception:
+        ok = False
+    if not ok:
+        return False
+    dlg = Gtk.Dialog(title=title, transient_for=transient, modal=True)
+    dlg.add_button("_OK", Gtk.ResponseType.OK)
+    hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    hbox.set_border_width(12)
+    hbox.pack_start(Gtk.Image.new_from_icon_name(
+        _ICON_FOR.get(mtype, "dialog-information"), Gtk.IconSize.DIALOG), False, False, 0)
+    vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    body_lbl = Gtk.Label(label=body)
+    body_lbl.set_selectable(True)
+    body_lbl.set_line_wrap(True)
+    body_lbl.set_xalign(0)
+    body_lbl.set_yalign(0)
+    vbox.pack_start(body_lbl, False, False, 0)
+    if command:
+        cmd_lbl = Gtk.Label()
+        cmd_lbl.set_markup("<tt>%s</tt>" % GLib.markup_escape_text(command))
+        cmd_lbl.set_selectable(True)
+        cmd_lbl.set_line_wrap(True)
+        cmd_lbl.set_xalign(0)
+        vbox.pack_start(cmd_lbl, False, False, 0)
+    hbox.pack_start(vbox, True, True, 0)
+    dlg.get_content_area().pack_start(hbox, True, True, 0)
+    dlg.show_all()
+    dlg.run()
+    dlg.destroy()
+    return True
+
+
 class JobView(Gtk.Box):
     """Operation chooser + backend driver. Testable headless (no pickers)."""
 
@@ -456,11 +501,7 @@ class JobView(Gtk.Box):
     def _dialog(self, mtype, title, text):
         if not self.interactive:
             return
-        dlg = Gtk.MessageDialog(transient_for=self.get_toplevel(), modal=True,
-                                message_type=mtype, buttons=Gtk.ButtonsType.OK, text=title)
-        dlg.format_secondary_text(text)
-        dlg.run()
-        dlg.destroy()
+        text_dialog(title, text, mtype=mtype, transient=self.get_toplevel())
 
     def _confirm(self, text):
         if not self.interactive:
@@ -553,34 +594,23 @@ class App(Gtk.Application):
         return True
 
 
-MISSING_IND_MSG = (
-    "AppIndicator3 がインストールされていないため、常駐アイコンを起動できません。\n"
-    "次をインストールして再実行してください:\n"
-    "  sudo apt install gir1.2-ayatanaappindicator3-0.1"
-)
+MISSING_IND_BODY = ("AppIndicator3 がインストールされていないため、常駐アイコンを起動できません。\n"
+                    "次をインストールして再実行してください:")
+MISSING_IND_CMD = "sudo apt install gir1.2-ayatanaappindicator3-0.1"
 
 
-def _fatal_error(message):
-    """Show the problem as a modal dialog when a display is available,
-    otherwise print to stderr. Returns True if a dialog was shown."""
-    try:
-        ok, _ = Gtk.init_check(None)
-    except Exception:
-        ok = False
-    if not ok:
-        return False
-    dlg = Gtk.MessageDialog(modal=True, message_type=Gtk.MessageType.ERROR,
-                            buttons=Gtk.ButtonsType.OK, text="elio-backup")
-    dlg.format_secondary_text(message)
-    dlg.run()
-    dlg.destroy()
-    return True
+def _fatal_error(body, command=None):
+    """Show an error dialog when a display is available, else stderr.
+    Returns True if a dialog was shown."""
+    if text_dialog("elio-backup", body, command=command, mtype=Gtk.MessageType.ERROR):
+        return True
+    return False
 
 
 def main():
     if IND is None:
-        sys.stderr.write("エラー: " + MISSING_IND_MSG + "\n")
-        _fatal_error(MISSING_IND_MSG)
+        sys.stderr.write("エラー: %s\n  %s\n" % (MISSING_IND_BODY, MISSING_IND_CMD))
+        _fatal_error(MISSING_IND_BODY, MISSING_IND_CMD)
         return 1
     return App().run(None)
 
