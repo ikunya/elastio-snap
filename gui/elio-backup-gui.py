@@ -523,10 +523,13 @@ class Tray:
             return
         try:
             self.indicator = IND.Indicator.new(
-                INDICATOR_ID, "drive-harddisk", IND.IndicatorStatus.ACTIVE)
+                INDICATOR_ID, "drive-harddisk", IND.IndicatorCategory.APPLICATION_STATUS)
         except Exception:
             self.indicator = None
             return
+        # new(id, icon_name, category) does NOT set visibility; the default
+        # status is PASSIVE (hidden). We must set ACTIVE for the icon to show.
+        self.indicator.set_status(IND.IndicatorStatus.ACTIVE)
         self.indicator.set_menu(self._build_menu())
         self.indicator.set_label(" elio", "elio-backup")
         self.view.on_status = self._on_status
