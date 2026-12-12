@@ -4,8 +4,9 @@ elastio-snap (0.12.11-3) unstable; urgency=medium
     (--json / --events-fd, --yes, --pass-fd); the zenity GUI now drives the
     core through this protocol.
   * Add elio-backup-gui: a PyGObject (GTK3) frontend with a resident
-    AppIndicator icon that runs as an unprivileged user, streams progress
-    events onto the tray icon, and elevates the work via pkexec.
+    AppIndicator icon that runs as an unprivileged user, mirrors progress of
+    backup/restore/dup/clone/export onto the tray icon, and elevates the work
+    via pkexec.
 
  -- AWASHIRO Ikuya <ikunya@gmail.com>  Sat, 12 Dec 2026 18:40:00 +0900
 

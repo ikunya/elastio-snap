@@ -2,13 +2,11 @@
 """elio-backup GTK3 frontend (PyGObject) with a resident AppIndicator icon.
 
 Why GTK3: the resident tray icon needs AppIndicator3 (StatusNotifierItem),
-which is a GTK3 library; it cannot live in the same process as GTK4. So this
-frontend is GTK3 and shows a persistent icon in the shell's indicator area
-(Ubuntu's "AppIndicator" extension hosts it).
+a GTK3 library that cannot live in the same process as GTK4.
 
 It talks to the elio-backup *backend* only through the NDJSON event protocol
-(doc-elio-backup/protocol.md) and elevates the privileged work via pkexec, so
-it runs as an unprivileged user (Wayland-safe).
+(doc-elio-backup/protocol.md) and elevates privileged work via pkexec, so it
+runs as an unprivileged user (Wayland-safe). One operation pair at a time.
 """
 import gi
 
@@ -23,9 +21,7 @@ import subprocess  # noqa: E402
 APP_ID = "com.github.elio.backup.gui"
 INDICATOR_ID = "com.github.elio.backup"
 
-# libayatana-appindicator prints a "deprecated, use -glib" notice on creation;
-# silence just that domain so normal users see nothing.
-try:
+try:  # silence libayatana-appindicator's "deprecated" notice
     GLib.log_set_handler("libayatana-appindicator",
                          GLib.LogLevelFlags.LEVEL_WARNING, lambda *a: None)
 except Exception:
@@ -48,7 +44,6 @@ def _load_appindicator():
 
 IND = _load_appindicator()
 
-# Optional desktop notifications (libnotify, Ubuntu: gir1.2-notify-0.7).
 try:
     gi.require_version("Notify", "0.7")
     from gi.repository import Notify  # noqa: E402
@@ -70,6 +65,21 @@ PHASE_LABEL = {
     "done": "完了",
 }
 
+# id, label, src_kind, src_label, dst_kind, dst_label, destructive, args(src, dst)
+OPERATIONS = [
+    ("backup", "バックアップ", "part", "パーティション", "file", "保存先ファイル", False,
+     lambda s, d: [s, d]),
+    ("restore", "リストア", "file", "イメージ", "part", "リストア先パーティション", True,
+     lambda s, d: ["restore", "%s:%s" % (s, d)]),
+    ("dup", "パーティションコピー", "part", "元パーティション", "part", "先パーティション", True,
+     lambda s, d: ["dup", "%s:%s" % (s, d)]),
+    ("clone", "ディスククローン", "disk", "元ディスク", "disk", "先ディスク", True,
+     lambda s, d: ["clone", s, d]),
+    ("export", "ディスクエクスポート", "file", "イメージ", "file", "出力イメージ", False,
+     lambda s, d: ["export", "-o", d, s]),
+]
+OP = {o[0]: o for o in OPERATIONS}
+
 
 def backend_bin():
     env = os.environ.get("ELIO_BACKUP_BIN")
@@ -87,27 +97,36 @@ def backend_command():
     return [binpath]
 
 
-def list_partitions():
+def _lsblk(types):
     try:
         out = subprocess.run(
             ["lsblk", "-b", "-n", "-l", "-o", "NAME,SIZE,FSTYPE,MOUNTPOINTS,TYPE"],
-            capture_output=True, text=True, check=True, timeout=10,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, check=True, timeout=10,
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return []
-    parts = []
+    devs = []
     for line in out.splitlines():
         cols = line.split()
-        if len(cols) < 5 or cols[4] != "part":
+        if len(cols) < 5 or cols[4] not in types:
             continue
         size = cols[1]
-        parts.append({
+        devs.append({
             "dev": "/dev/" + cols[0],
             "size": int(size) if size.isdigit() else 0,
             "fstype": "" if cols[2] in ("", "[none]") else cols[2],
             "mount": "" if cols[3] in ("", "[none]") else cols[3].split(",")[0],
         })
-    return parts
+    return devs
+
+
+def list_partitions():
+    return _lsblk(("part",))
+
+
+def list_disks():
+    return _lsblk(("disk",))
 
 
 def human_size(nbytes):
@@ -121,8 +140,8 @@ def human_size(nbytes):
     return f"{val:.1f}TiB"
 
 
-class BackupView(Gtk.Box):
-    """Backup UI + backend driver. Reusable and testable on its own."""
+class JobView(Gtk.Box):
+    """Operation chooser + backend driver. Testable headless (no pickers)."""
 
     def __init__(self, interactive=True):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -131,41 +150,48 @@ class BackupView(Gtk.Box):
         self.state = "idle"          # idle | running | done | error
         self.last_rc = None
         self.last_error = ""
-        self._devices = []
         self._outbuf = b""
         self._errbuf = b""
         self._pulse_src = None
-        # Optional callbacks the tray connects to (kept None in tests).
-        self.on_status = None
+        self.on_status = None        # tray hooks
         self.on_state = None
 
         self.set_border_width(12)
         self._build_ui()
-        self.refresh_devices()
+        self._on_op_changed()
 
     def _build_ui(self):
-        self.pack_start(Gtk.Label(label="バックアップ元のパーティション", xalign=0), False, False, 0)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        row.pack_start(Gtk.Label(label="操作", xalign=0), False, False, 0)
+        self.op = Gtk.ComboBoxText()
+        for oid, label, *_ in OPERATIONS:
+            self.op.append(oid, label)
+        self.op.set_active_id("backup")
+        self.op.connect("changed", lambda _w: self._on_op_changed())
+        row.pack_start(self.op, True, True, 0)
+        self.pack_start(row, False, False, 0)
 
-        self.listbox = Gtk.ListBox()
-        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
-        scrolled = Gtk.ScrolledWindow()
-        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scrolled.set_min_content_height(160)
-        scrolled.set_vexpand(True)
-        scrolled.add(self.listbox)
-        self.pack_start(scrolled, True, True, 0)
+        self.src_label = Gtk.Label(label="", xalign=0)
+        self.pack_start(self.src_label, False, False, 0)
+        self.src = Gtk.Entry()
+        self.src.set_hexpand(True)
+        src_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        src_row.pack_start(self.src, True, True, 0)
+        src_btn = Gtk.Button(label="選択…")
+        src_btn.connect("clicked", lambda _b: self._pick("src"))
+        src_row.pack_start(src_btn, False, False, 0)
+        self.pack_start(src_row, False, False, 0)
 
-        refresh = Gtk.Button(label="一覧を更新")
-        refresh.connect("clicked", lambda _b: self.refresh_devices())
-        self.pack_start(refresh, False, False, 0)
-
-        dest_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        dest_box.pack_start(Gtk.Label(label="保存先ファイル", xalign=0), False, False, 0)
-        self.dest = Gtk.Entry()
-        self.dest.set_hexpand(True)
-        self.dest.set_text("/backups/backup.img")
-        dest_box.pack_start(self.dest, True, True, 0)
-        self.pack_start(dest_box, False, False, 0)
+        self.dst_label = Gtk.Label(label="", xalign=0)
+        self.pack_start(self.dst_label, False, False, 0)
+        self.dst = Gtk.Entry()
+        self.dst.set_hexpand(True)
+        dst_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        dst_row.pack_start(self.dst, True, True, 0)
+        dst_btn = Gtk.Button(label="選択…")
+        dst_btn.connect("clicked", lambda _b: self._pick("dst"))
+        dst_row.pack_start(dst_btn, False, False, 0)
+        self.pack_start(dst_row, False, False, 0)
 
         self.status = Gtk.Label(label="待機中", xalign=0)
         self.pack_start(self.status, False, False, 0)
@@ -176,51 +202,89 @@ class BackupView(Gtk.Box):
         self.pack_start(self.progressbar, False, False, 0)
 
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.start_btn = Gtk.Button(label="バックアップ実行")
-        self.start_btn.connect("clicked", self.on_backup)
+        self.run_btn = Gtk.Button(label="実行")
+        self.run_btn.connect("clicked", self.on_run)
         self.cancel_btn = Gtk.Button(label="中止")
         self.cancel_btn.set_sensitive(False)
         self.cancel_btn.connect("clicked", self.on_cancel)
-        actions.pack_start(self.start_btn, False, False, 0)
+        actions.pack_start(self.run_btn, False, False, 0)
         actions.pack_start(self.cancel_btn, False, False, 0)
         self.pack_start(actions, False, False, 0)
 
-    def _clear_listbox(self):
-        # GTK3 ListBox has no remove_all(); detach every child explicitly.
-        for row in self.listbox.get_children():
-            self.listbox.remove(row)
+    def current_op(self):
+        return self.op.get_active_id() or "backup"
 
-    def refresh_devices(self):
-        self._clear_listbox()
-        self._devices = []
-        for p in list_partitions():
-            label = "{}  ·  {}  ·  {}{}".format(
-                p["dev"], human_size(p["size"]), p["fstype"] or "no-fs",
-                ("  → " + p["mount"]) if p["mount"] else "",
-            )
-            row = Gtk.ListBoxRow()
-            row.add(Gtk.Label(label=label, xalign=0))
-            self.listbox.add(row)
-            self._devices.append(p["dev"])
-        self.listbox.show_all()
+    def _on_op_changed(self):
+        _, _l, sk, sl, dk, dl, _d, _fn = OP[self.current_op()]
+        self.src_label.set_text(sl)
+        self.dst_label.set_text(dl)
+        self._src_kind, self._dst_kind = sk, dk
 
-    def selected_device(self):
-        row = self.listbox.get_selected_row()
-        if row is None:
+    def build_argv(self):
+        """Return the backend argv tail for the current selection, or None."""
+        src = self.src.get_text().strip()
+        dst = self.dst.get_text().strip()
+        if not src or not dst:
             return None
-        idx = row.get_index()
-        return self._devices[idx] if 0 <= idx < len(self._devices) else None
+        return list(OP[self.current_op()][7](src, dst))
 
-    def on_backup(self, _button=None):
-        dev = self.selected_device()
-        dest = self.dest.get_text().strip()
-        if not dev:
-            self._dialog_error("パーティションを選択してください")
+    def on_run(self, _button=None):
+        argv = self.build_argv()
+        if argv is None:
+            self._dialog_error("入力と出力を指定してください")
             return
-        if not dest:
-            self._dialog_error("保存先ファイルを指定してください")
+        if OP[self.current_op()][6] and self.interactive:
+            if not self._confirm("対象が上書きされる可能性があります。続行しますか？"):
+                return
+        self.start(backend_command() + argv + ["--yes", "--json"])
+
+    def _pick(self, which):
+        kind = self._src_kind if which == "src" else self._dst_kind
+        entry = self.src if which == "src" else self.dst
+        if not self.interactive:
             return
-        self.start(backend_command() + [dev, dest, "--yes", "--json"])
+        if kind == "file":
+            path = self._pick_file(save=(self.current_op() in ("backup", "export") and which == "dst"))
+        else:
+            path = self._pick_device(kind)
+        if path:
+            entry.set_text(path)
+
+    def _pick_file(self, save):
+        action = Gtk.FileChooserAction.SAVE if save else Gtk.FileChooserAction.OPEN
+        dlg = Gtk.FileChooserDialog(title="ファイルを選択", transient_for=self.get_toplevel(),
+                                    action=action)
+        dlg.add_buttons("_キャンセル", Gtk.ResponseType.CANCEL,
+                        "_選択", Gtk.ResponseType.OK)
+        path = None
+        if dlg.run() == Gtk.ResponseType.OK:
+            path = dlg.get_filename()
+        dlg.destroy()
+        return path
+
+    def _pick_device(self, kind):
+        devs = list_disks() if kind == "disk" else list_partitions()
+        dlg = Gtk.Dialog(title="デバイスを選択", transient_for=self.get_toplevel(), modal=True)
+        dlg.add_buttons("_キャンセル", Gtk.ResponseType.CANCEL, "_選択", Gtk.ResponseType.OK)
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.set_min_content_height(240)
+        lb = Gtk.ListBox()
+        for p in devs:
+            r = Gtk.ListBoxRow()
+            r.add(Gtk.Label(label="{}  ·  {}  ·  {}".format(
+                p["dev"], human_size(p["size"]), p["fstype"] or (p["mount"] or "-")), xalign=0))
+            lb.add(r)
+        sw.add(lb)
+        dlg.get_content_area().pack_start(sw, True, True, 0)
+        dlg.show_all()
+        chosen = None
+        if dlg.run() == Gtk.ResponseType.OK:
+            row = lb.get_selected_row()
+            if row is not None:
+                chosen = devs[row.get_index()]["dev"]
+        dlg.destroy()
+        return chosen
 
     def start(self, argv):
         try:
@@ -348,7 +412,7 @@ class BackupView(Gtk.Box):
             self.on_state(self.state)
 
     def set_running(self, running):
-        self.start_btn.set_sensitive(not running)
+        self.run_btn.set_sensitive(not running)
         self.cancel_btn.set_sensitive(running)
 
     def finalize(self, rc, image=None):
@@ -357,19 +421,20 @@ class BackupView(Gtk.Box):
         self._stop_pulsing()
         self.set_running(False)
         self.last_rc = rc
+        op = OP[self.current_op()][1]
         if rc == 0:
             self.state = "done"
             self.progressbar.set_fraction(1.0)
             self._set_status("完了: " + (image or ""))
-            self._notify("elio-backup 完了", "バックアップが完了しました")
-            self._dialog_info("バックアップが完了しました:\n" + (image or ""))
+            self._notify("elio-backup 完了", op + "が完了しました")
+            self._dialog_info(op + "が完了しました:\n" + (image or ""))
         else:
             self.state = "error"
             errtail = self._errbuf.decode("utf-8", "replace").strip()
             self._set_status("失敗 (exit %d)" % rc)
             detail = self.last_error or errtail or "不明なエラー"
-            self._notify("elio-backup エラー", "失敗しました (exit %d)" % rc)
-            self._dialog_error("バックアップに失敗しました (exit %d):\n%s" % (rc, detail))
+            self._notify("elio-backup エラー", op + "に失敗しました (exit %d)" % rc)
+            self._dialog_error(op + "に失敗しました (exit %d):\n%s" % (rc, detail))
         self._emit_state()
 
     # -- dialogs / notifications --------------------------------------------
@@ -390,22 +455,27 @@ class BackupView(Gtk.Box):
     def _dialog(self, mtype, title, text):
         if not self.interactive:
             return
-        parent = self.get_toplevel()
-        dlg = Gtk.MessageDialog(transient_for=parent, modal=True,
-                                message_type=mtype, buttons=Gtk.ButtonsType.OK,
-                                text=title)
+        dlg = Gtk.MessageDialog(transient_for=self.get_toplevel(), modal=True,
+                                message_type=mtype, buttons=Gtk.ButtonsType.OK, text=title)
         dlg.format_secondary_text(text)
         dlg.run()
         dlg.destroy()
 
+    def _confirm(self, text):
+        if not self.interactive:
+            return True
+        dlg = Gtk.MessageDialog(transient_for=self.get_toplevel(), modal=True,
+                                message_type=Gtk.MessageType.WARNING,
+                                buttons=Gtk.ButtonsType.OK_CANCEL, text="確認")
+        dlg.format_secondary_text(text)
+        ok = dlg.run() == Gtk.ResponseType.OK
+        dlg.destroy()
+        return ok
+
 
 class Tray:
-    """Resident AppIndicator that mirrors the backup status in the shell."""
-
     def __init__(self, app, window, view):
-        self.app = app
-        self.window = window
-        self.view = view
+        self.app, self.window, self.view = app, window, view
         self.indicator = None
         if IND is None:
             return
@@ -422,10 +492,10 @@ class Tray:
 
     def _build_menu(self):
         menu = Gtk.Menu()
-        show = Gtk.MenuItem(label="バックアップ…")
+        show = Gtk.MenuItem(label="開く…")
         show.connect("activate", lambda _m: self._present())
-        run = Gtk.MenuItem(label="バックアップ開始")
-        run.connect("activate", lambda _m: self.view.on_backup())
+        run = Gtk.MenuItem(label="実行")
+        run.connect("activate", lambda _m: self.view.on_run())
         quit_ = Gtk.MenuItem(label="終了")
         quit_.connect("activate", lambda _m: self.app.quit())
         for item in (show, run, Gtk.SeparatorMenuItem(), quit_):
@@ -438,7 +508,6 @@ class Tray:
         self.window.present()
 
     def _on_status(self, text):
-        # StatusNotifier labels are short; keep a compact running hint.
         if self.indicator:
             txt = text if len(text) <= 12 else (text[:11] + "…")
             self.indicator.set_label(" " + txt, "elio-backup")
@@ -470,8 +539,8 @@ class App(Gtk.Application):
         if self.window is None:
             self.window = Gtk.ApplicationWindow(application=self)
             self.window.set_title("elio-backup")
-            self.window.set_default_size(560, 520)
-            self.view = BackupView(interactive=True)
+            self.window.set_default_size(560, 360)
+            self.view = JobView(interactive=True)
             self.window.add(self.view)
             self.tray = Tray(self, self.window, self.view)
             self.window.connect("delete-event", self._on_delete)
@@ -479,8 +548,7 @@ class App(Gtk.Application):
         self.window.present()
 
     def _on_delete(self, *_):
-        # Close hides to the resident icon; quit via the tray menu.
-        self.window.hide()
+        self.window.hide()          # keep the resident icon
         return True
 
 

@@ -83,6 +83,7 @@ Windows の VSS (Volume Shadow Copy Service) に相当する。
 | [doc-elio-backup/spec.md](doc-elio-backup/spec.md) | elio-backup 完全仕様書 (backup/restore/dup/export/shrink/remote) |
 | [doc-elio-backup/gui.md](doc-elio-backup/gui.md) | GUI (zenity) の操作フロー仕様 |
 | [doc-elio-backup/tests.md](doc-elio-backup/tests.md) | elio-backup-test 自動テストスイートの仕様 |
+| [doc-elio-backup/frontend-gtk.md](doc-elio-backup/frontend-gtk.md) | GTK3 フロントエンド（常駐アイコン）と対応 Ubuntu バージョン |
 | [doc-elio-backup/protocol.md](doc-elio-backup/protocol.md) | バックエンド／フロントエンド間 NDJSON イベント契約 |
 
 ### elastio-snap（元のリポジトリ由来・未変更）
@@ -145,11 +146,10 @@ sudo elio-backup /dev/sda1 /backups/sda1.img --yes --json
 | `elio-backup gui` | zenity（既定） | `sudo elio-backup gui`（全体 root） |
 | `elio-backup gui --frontend=gtk` / `elio-backup-gui` | PyGObject (GTK3) | **一般ユーザーで実行**。操作時のみ pkexec で昇格 |
 
-GTK フロントエンド（`elio-backup-gui`）は **AppIndicator3 の常駐アイコン**を持つかつ、
-パーティション一覧・保存先指定・実時間進捗・完了/失敗の通知を出す。常駐アイコンは
-StatusNotifierItem で、これを提供する AppIndicator3 が GTK3 由来のため
-GTK3 実装になっている（GTK4 と同一プロセスに共存不可）。Ubuntu の
+GTK フロントエンド（`elio-backup-gui`）は **AppIndicator3 の常駐アイコン**を持ち、
+backup / restore / dup / clone / export のいずれも、実行中はアイコンを
+`ATTENTION`（注意）に切り替えて進捗をラベル表示する。Ubuntu の
 `ubuntu-appindicators` シェル拡張がトレイ領域を描画する。Wayland 対応のため
 **sudo せず通常ユーザーで**起動し、root 権限の作業は pkexec で行う。
-GTK 版は当面 backup フローのみ対応（restore/clone/dup/export は zenity 経由）。
+詳細・対応 Ubuntu バージョンは [doc-elio-backup/frontend-gtk.md](doc-elio-backup/frontend-gtk.md) を参照。
 
