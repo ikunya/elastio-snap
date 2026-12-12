@@ -137,3 +137,16 @@ sudo elio-backup /dev/sda1 /backups/sda1.img --yes --json
 
 契約の詳細とフロントエンド追加手順は [doc-elio-backup/protocol.md](doc-elio-backup/protocol.md) を参照。
 **通常ユーザの起動方法や既存テスト（`elio-test.sh`, `elio-backup-test`）の使い方は変わらない。**
+
+### GUI フロントエンド（zenity / gtk）
+
+| 起動 | 実体 | 権限 |
+|------|------|------|
+| `elio-backup gui` | zenity（既定） | `sudo elio-backup gui`（全体 root） |
+| `elio-backup gui --frontend=gtk` / `elio-backup-gui` | PyGObject (GTK4) | **一般ユーザーで実行**。操作時のみ pkexec で昇格 |
+
+GTK フロントエンド（`elio-backup-gui`）はパーティション一覧・保存先指定・
+実時間進捗（プログレスバー）・完了/失敗の通知を出す。Wayland 対応のため
+**sudo せず通常ユーザーで**起動し、root 権限の作業は pkexec で行う。
+GTK 版は当面 backup フローのみ対応（restore/clone/dup/export は zenity 経由）。
+
