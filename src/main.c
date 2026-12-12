@@ -275,10 +275,14 @@ static struct block_device *elastio_snap_blkdev_get_by_path(struct bdev_containe
 
 	return bd_c->bd_handle->bdev;
 #elif defined HAVE_BDEV_FILE_OPEN_BY_PATH
-	bd_c->bdev_file = bdev_file_open_by_path(path, mode, holder, NULL);
-	if (IS_ERR(bd_c->bdev_file))
-		return ERR_PTR(-ENOTBLK);
-
+	{
+		blk_mode_t blk_mode = BLK_OPEN_READ;
+		if (mode & FMODE_WRITE)
+			blk_mode |= BLK_OPEN_WRITE;
+		bd_c->bdev_file = bdev_file_open_by_path(path, blk_mode, holder, NULL);
+		if (IS_ERR(bd_c->bdev_file))
+			return ERR_PTR(-ENOTBLK);
+	}
 	return file_bdev(bd_c->bdev_file);
 #elif defined HAVE_BLKDEV_GET_BY_PATH_4
 	bd_c->bdev = blkdev_get_by_path(path, mode, holder, NULL);
@@ -299,7 +303,7 @@ static int elastio_snap_blkdev_put(struct bdev_container *bd_c)
 #if defined HAVE_BDEV_OPEN_BY_PATH
 	bdev_release(bd_c->bd_handle);
 #elif defined HAVE_BDEV_FILE_OPEN_BY_PATH
-	fput(bd_c->bdev_file);
+	bdev_fput(bd_c->bdev_file);
 #elif defined HAVE_BLKDEV_PUT_1
 	blkdev_put(bd_c->bdev);
 #elif defined HAVE_BLKDEV_PUT_HOLDER
@@ -770,7 +774,10 @@ static inline MRF_RETURN_TYPE elastio_snap_null_mrf(struct bio *bio){
 #ifndef MRF_RETURN_TYPE_VOID
 	percpu_ref_get(&elastio_snap_bio_bi_disk(bio)->queue->q_usage_counter);
 #endif
-	MRF_RETURN_VALUE(elastio_blk_mq_submit_bio(bio));
+	if (elastio_blk_mq_submit_bio)
+		MRF_RETURN_VALUE(elastio_blk_mq_submit_bio(bio));
+	else
+		MRF_RETURN_VALUE(submit_bio_noacct(bio));
 }
 
 static inline int elastio_snap_call_mrf(make_request_fn *fn, struct bio *bio){
@@ -4699,11 +4706,6 @@ static int find_orig_fops(struct block_device *bdev, struct block_device_operati
 
 	if(orig_mrf != tracing_mrf){
 		if (!orig_mrf){
-			if (!elastio_blk_mq_submit_bio){
-				LOG_ERROR(-EFAULT, "error finding original mrf, original submit_bio and elastio_snap_null_mrf both are empty");
-				return -EFAULT;
-			}
-
 			orig_mrf = elastio_snap_null_mrf;
 			LOG_DEBUG("original mrf is empty, set to elastio_snap_null_mrf = %p; orig ops = %p", orig_mrf, orig_ops);
 		}
@@ -6913,7 +6915,7 @@ static void restore_system_call_table(void)
 		syscall_set_hook(system_call_table, __NR_mount, NULL, orig_mount);
 		syscall_set_hook(system_call_table, __NR_umount2, NULL, orig_umount);
 #ifdef HAVE_SYS_OLDUMOUNT
-		syscall_set_hook(system_call_table, __NR_umount, NULL, orig_oldmount);
+		syscall_set_hook(system_call_table, __NR_umount, NULL, orig_oldumount);
 #endif
 		preempt_enable();
 	}
