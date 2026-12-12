@@ -1,3 +1,2 @@
 elio-backup usr/bin
-tests/elio-test.sh usr/share/elio-backup/tests
-tests/run-tests.sh usr/share/elio-backup/tests
+tests/elio-backup-test usr/bin

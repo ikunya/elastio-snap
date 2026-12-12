@@ -1,7 +1,8 @@
 elastio-snap (0.12.11-2) unstable; urgency=medium
 
-  * Add elio-backup package shipping the elio-backup tool, its documentation
-    (README.md, SPEC-*.md) and the test scripts.
+  * Add elio-backup package shipping /usr/bin/elio-backup, the
+    elio-backup-test suite (renamed from tests/run-tests.sh), the docs
+    (README.md, SPEC-*.md) and test metadata.
 
  -- AWASHIRO Ikuya <ikunya@gmail.com>  Sat, 12 Dec 2026 15:48:35 +0900
 

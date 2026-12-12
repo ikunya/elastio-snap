@@ -2,18 +2,18 @@
 
 ## 1. 概要
 
-`tests/run-tests.sh` は elio-backup のサブコマンド (backup / restore / dup / export) を
+`elio-backup-test`（リポジトリでは `tests/elio-backup-test`、インストール後は `/usr/bin/elio-backup-test`）は elio-backup のサブコマンド (backup / restore / dup / export) を
 ブロックデバイス上で実行し、exit code と出力を検証する自動テストスイート。
 
 - root 権限で実行
 - elastio-snap カーネルモジュールのロードを前提
 - 実デバイス (SSD / パーティション) または loop デバイスを使用
-- テスト結果は `tests/results/` にログ + サマリーを出力
+- テスト結果は結果ディレクトリにログ + サマリーで出力する。結果ディレクトリは `ELIO_TEST_RESULT_DIR` で指定でき、未指定ならスクリプト隣の `results/`（インストール版で書込不可な場合は `/var/tmp/elio-backup-test-results`）を使う
 
 ## 2. インターフェース
 
 ```
-sudo tests/run-tests.sh [elio-backup-path] [--src <dev>] [--dst <dev>] [--dst-small <dev>] [--big <dev>]
+sudo elio-backup-test [elio-backup-path] [--src <dev>] [--dst <dev>] [--dst-small <dev>] [--big <dev>]
 ```
 
 ### 2.1 引数
@@ -198,8 +198,8 @@ ERROR: DST (32GiB) < SRC (465GiB)
 
 | パス | 内容 |
 |------|------|
-| `tests/results/<test_name>.log` | 各テストの詳細ログ |
-| `tests/results/summary.txt` | 全テストの PASS/FAIL/SKIP 一覧 + 集計 |
+| `<results>/<test_name>.log` | 各テストの詳細ログ |
+| `<results>/summary.txt` | 全テストの PASS/FAIL/SKIP 一覧 + 集計 |
 
 ### 5.1 ログ形式
 

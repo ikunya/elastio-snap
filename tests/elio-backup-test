@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # elio-backup automated test suite
 #
-# Usage: sudo ./tests/run-tests.sh [path-to-elio-backup]
+# Usage: sudo elio-backup-test [path-to-elio-backup] [options]
+#        (run from a checkout: sudo ./tests/elio-backup-test ...)
 #
 # Requirements:
 #   - root
@@ -14,8 +15,11 @@
 #   - at least 4 free loop devices
 #
 # Output:
-#   tests/results/          — per-test log files
-#   tests/results/summary.txt — pass/fail summary
+#   <results>/          — per-test log files
+#   <results>/summary.txt — pass/fail summary
+#   <results> is $ELIO_TEST_RESULT_DIR if set, otherwise ./results next to the
+#   script (source checkout) falling back to /var/tmp/elio-backup-test-results
+#   when that directory is not writable (installed command).
 #
 # Each log file contains:
 #   - Test name
@@ -72,14 +76,23 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-ELIO_BACKUP="${ELIO_BACKUP:-/home/ikuya/git/elastio-snap/elio-backup}"
+ELIO_BACKUP="${ELIO_BACKUP:-elio-backup}"
 TEST_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# Results directory: $ELIO_TEST_RESULT_DIR if set, otherwise ./results next to
+# the script. When that is not writable (e.g. installed as
+# /usr/bin/elio-backup-test), fall back to a location under /var/tmp.
+RESULT_DIR="${ELIO_TEST_RESULT_DIR:-$TEST_DIR/results}"
+if ! mkdir -p "$RESULT_DIR" 2>/dev/null; then
+    RESULT_DIR="${TMPDIR:-/var/tmp}/elio-backup-test-results"
+    mkdir -p "$RESULT_DIR"
+fi
 
 # Required tests: always run regardless of --skip-passed
 REQUIRED_TESTS="backup_full backup_incremental restore dup_live"
 
 # Previous results file (saved before overwriting summary)
-PREV_RESULTS="$TEST_DIR/results/.last_results"
+PREV_RESULTS="$RESULT_DIR/.last_results"
 
 # Check if a test should be skipped (only when --skip-passed is active)
 maybe_skip() {
@@ -97,7 +110,6 @@ maybe_skip() {
     fi
     return 1
 }
-RESULT_DIR="$TEST_DIR/results"
 WORK_DIR="/var/tmp/elio-backup-test-$$"
 LOG_PREFIX="$RESULT_DIR"
 

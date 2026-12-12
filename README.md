@@ -78,7 +78,7 @@ Windows の VSS (Volume Shadow Copy Service) に相当する。
 | [BUILDING-PACKAGE.md](BUILDING-PACKAGE.md) | .deb パッケージのビルド (Ubuntu/Debian) |
 | [SPEC-elio-backup.md](SPEC-elio-backup.md) | elio-backup 完全仕様書 (backup/restore/dup/export/shrink/remote) |
 | [SPEC-elio-backup-gui.md](SPEC-elio-backup-gui.md) | GUI (zenity) の操作フロー仕様 |
-| [SPEC-elio-backup-tests.md](SPEC-elio-backup-tests.md) | tests/run-tests.sh 自動テストスイートの仕様 |
+| [SPEC-elio-backup-tests.md](SPEC-elio-backup-tests.md) | elio-backup-test 自動テストスイートの仕様 |
 | [doc/STRUCTURE.md](doc/STRUCTURE.md) | .elastio COW ファイルのバイナリ構造 |
 | [doc/elioctl.8.md](doc/elioctl.8.md) | elioctl コマンドリファレンス |
 | [doc/elastio-update-img.8.md](doc/elastio-update-img.8.md) | elastio-update-img コマンドリファレンス |
