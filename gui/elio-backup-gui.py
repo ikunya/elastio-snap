@@ -11,7 +11,7 @@ runs as an unprivileged user (Wayland-safe). One operation pair at a time.
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GLib  # noqa: E402
+from gi.repository import Gtk, GLib, Pango  # noqa: E402
 
 import json  # noqa: E402
 import os  # noqa: E402
@@ -347,6 +347,30 @@ class JobView(Gtk.Box):
         dlg.destroy()
         return path
 
+    _DEV_COLS = (130, 72, 110)   # fixed widths for device/size/fstype; mount takes the rest
+
+    def _dev_row(self, cells, bold=False):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        box.set_border_width(0)
+        attrs = Pango.AttrList()
+        if bold:
+            attrs.insert(Pango.attr_weight_new(Pango.Weight.BOLD))
+        for i, text in enumerate(cells):
+            lbl = Gtk.Label()
+            lbl.set_text(text)
+            lbl.set_xalign(0)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            if i < len(self._DEV_COLS):
+                lbl.set_size_request(self._DEV_COLS[i], -1)
+            else:
+                lbl.set_hexpand(True)   # last column (mount) absorbs remaining width
+            if bold:
+                lbl.set_attributes(attrs)
+            box.pack_start(lbl, False, False, 0)
+        row = Gtk.ListBoxRow()
+        row.add(box)
+        return row
+
     def _pick_device(self, kind):
         devs = list_disks() if kind == "disk" else list_partitions()
         dlg = Gtk.Dialog(title="デバイスを選択", transient_for=self.get_toplevel(), modal=True)
@@ -355,19 +379,28 @@ class JobView(Gtk.Box):
         sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         sw.set_min_content_height(240)
         lb = Gtk.ListBox()
+
+        header = self._dev_row(["デバイス", "サイズ", "FS", "マウント"], bold=True)
+        header.set_selectable(False)
+        header.set_sensitive(False)
+        lb.add(header)                      # index 0; data rows start at 1
         for p in devs:
-            r = Gtk.ListBoxRow()
-            r.add(Gtk.Label(label="{}  ·  {}  ·  {}".format(
-                p["dev"], human_size(p["size"]), p["fstype"] or (p["mount"] or "-")), xalign=0))
-            lb.add(r)
+            lb.add(self._dev_row([
+                p["dev"], human_size(p["size"]),
+                p["fstype"] or "-", p["mount"] or "-",
+            ]))
+
         sw.add(lb)
-        dlg.get_content_area().pack_start(sw, True, True, 0)
+        area = dlg.get_content_area()
+        area.pack_start(sw, True, True, 0)
+        dlg.set_default_size(480, 320)
         dlg.show_all()
+
         chosen = None
         if dlg.run() == Gtk.ResponseType.OK:
             row = lb.get_selected_row()
-            if row is not None:
-                chosen = devs[row.get_index()]["dev"]
+            if row is not None and row.get_index() >= 1:
+                chosen = devs[row.get_index() - 1]["dev"]
         dlg.destroy()
         return chosen
 
