@@ -662,7 +662,7 @@ elio-backup - elastio-snap によるブロックデバイス バックアップ/
   elio-backup [-p <port>] export [--boot mbr|efi|hybrid] -o <output> <image1> [image2 ...]
   elio-backup clone [--grow] [--verify] [--bs <size>] <src_disk> <dst_disk>
   elio-backup dup [--bs <size>] [--no-zero] [--verify] [--shrink <size>] <src>:<dst> [...]
-   elio-backup gui [--frontend=zenity]
+   elio-backup gui [--frontend=zenity|gtk]
    elio-backup -h | --help
 
 オプション:
@@ -678,7 +678,8 @@ elio-backup - elastio-snap によるブロックデバイス バックアップ/
     コア（バックエンド）は UI を持たず、--json / --events-fd で NDJSON
     イベント（hello/phase/progress/confirm/info/error/result）を出力する。
     GUI は同じ口を読む差し替え可能なフロントエンド。仕様は
-    doc-elio-backup/protocol.md を参照。現行フロントエンド: zenity。
+    doc-elio-backup/protocol.md を参照。フロントエンド: zenity, gtk
+    (gtk は elio-backup-gui パッケージ / 一般ユーザーで起動し pkexec で昇格)。
 
  引数:
   <block_device>   ソース/ターゲットのブロックデバイス
@@ -1723,6 +1724,30 @@ gui_show_post_msg() {
     fi
 }
 
+# --- GTK (PyGObject) frontend launcher ---
+# Locates gui/elio-backup-gui.py (dev tree or /usr/share/elio-backup) and runs
+# it as python3. The GUI is a thin client over the NDJSON protocol; it elevates
+# the actual work itself via pkexec, so it should be run as a normal user.
+gui_gtk() {
+    local self dir py found=""
+    self="${BASH_SOURCE[0]}"
+    dir="$(cd -- "$(dirname -- "$self")" && pwd)"
+    for py in "${ELIO_GUI_PY:-}" \
+              "$dir/gui/elio-backup-gui.py" \
+              "/usr/share/elio-backup/elio-backup-gui.py"; do
+        [[ -n "$py" && -f "$py" ]] && { found="$py"; break; }
+    done
+    [[ -n "$found" ]] || die "GTK フロントエンドが見つかりません (elio-backup-gui パッケージをインストールするか ELIO_GUI_PY で指定)" 1
+    command -v python3 &>/dev/null || die "python3 が必要です (GTK フロントエンドには python3-gi 等)" 1
+    export ELIO_BACKUP_BIN="${ELIO_BACKUP_BIN:-$self}"
+    if [[ "${ELIO_GUI_DRY_RUN:-0}" == 1 ]]; then
+        printf 'python3 %s\n' "$found"
+        return 0
+    fi
+    [[ $EUID -ne 0 ]] || err "root で GUI を起動しました。Wayland では一般ユーザーで実行し、昇格は pkexec に任せてください"
+    exec python3 "$found" "$@"
+}
+
 do_gui() {
     check_zenity
     gui_init
@@ -2289,8 +2314,9 @@ main() {
         done
         case "$frontend" in
             zenity) do_gui ;;
-            gtk|qt) die "フロントエンド '$frontend' はまだ実装されていません (現行: zenity)" 1 ;;
-            *) die "未知のフロントエンド: $frontend (利用可能: zenity)" 1 ;;
+            gtk)    gui_gtk ;;
+            qt)     die "フロントエンド 'qt' は未実装です (利用可能: zenity, gtk)" 1 ;;
+            *) die "未知のフロントエンド: $frontend (利用可能: zenity, gtk)" 1 ;;
         esac
     elif [[ "$1" == "restore" ]]; then
         [[ $# -ge 2 ]] || { usage >&2; exit 1; }

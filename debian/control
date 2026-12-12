@@ -55,3 +55,20 @@ Description: block-level backup tool for elastio-snap
   incremental live backups of block devices (backup, restore, clone, dup,
   export). This package installs the elio-backup script together with its
   documentation and the test scripts.
+
+Package: elio-backup-gui
+Architecture: all
+Section: admin
+Depends: elio-backup (= ${binary:Version}),
+         python3,
+         python3-gi,
+         gir1.2-gtk-4.0,
+         gir1.2-notify-0.7,
+         pkexec,
+         util-linux,
+         ${misc:Depends}
+Description: GTK4 graphical frontend for elio-backup
+  A PyGObject (GTK4) front end for elio-backup. It runs as an unprivileged
+  user, drives the elio-backup backend through its NDJSON event protocol and
+  elevates the actual work via pkexec, showing live progress and desktop
+  notifications.

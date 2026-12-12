@@ -43,6 +43,7 @@ debian/elastio-snap-utils/
 debian/libelastio-snap1/
 debian/libelastio-snap-dev/
 debian/elio-backup/
+debian/elio-backup-gui/
 
 # elio-backup test output
 tests/results/

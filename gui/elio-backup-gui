@@ -1,0 +1,10 @@
+#!/bin/sh
+# Launcher for the elio-backup GTK4 frontend.
+# Run as a normal user; the frontend elevates the actual work via pkexec.
+for py in "${ELIO_GUI_PY:-}" /usr/share/elio-backup/elio-backup-gui.py; do
+    if [ -n "$py" ] && [ -f "$py" ]; then
+        exec python3 "$py" "$@"
+    fi
+done
+echo "elio-backup-gui: elio-backup-gui.py が見つかりません" >&2
+exit 1
