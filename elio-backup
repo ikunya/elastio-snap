@@ -7,6 +7,9 @@ LOCK_DIR="/run/elio-backup"
 LOCAL_COW_DIR="/var/lib/elio-backup"
 COW_DIR=""
 TMP_DIR=""
+ELIO_SELF=""
+ELIO_CORE_RC=0
+ELIO_CORE_LOG=""
 ELIO_POST_MSG_FILE=""
 BACKEND="local"
 REMOTE=""
@@ -22,9 +25,70 @@ COMPRESS_CMD=""
 DECOMPRESS_CMD=""
 EXT=""
 
+# --- Backend/frontend contract (see doc/elio-backup-protocol.md) ---
+JSON=0                 # emit machine-readable NDJSON events
+ASSUME_YES=0           # --yes: never prompt for confirmation
+EVENTS_FD=""           # fd that NDJSON events are written to when JSON=1
+PASS_FD=""             # fd to read one line of secret (FTP password) from
+ELIO_RESULT_IMAGE=""   # set when a backup produced an image (reported in result)
+
+_json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\n'/\\n}"
+    printf '%s' "$s"
+}
+
+# emit a raw (pre-formatted) NDJSON line to the events fd when JSON=1
+emit_raw() {
+    [[ "$JSON" == 1 ]] || return 0
+    printf '%s\n' "$1" >&"$EVENTS_FD"
+}
+ev_hello()    { emit_raw '{"type":"hello","tool":"elio-backup","protocol":1}'; }
+ev_phase()    { emit_raw "{\"type\":\"phase\",\"name\":\"$(_json_escape "$1")\"}"; }
+ev_info()     { emit_raw "{\"type\":\"info\",\"msg\":\"$(_json_escape "$1")\"}"; }
+ev_error()    { emit_raw "{\"type\":\"error\",\"msg\":\"$(_json_escape "$1")\",\"rc\":${2:-1}}"; }
+# ev_progress <pct:0-100 or -1 for indeterminate> <phase> <bytes> <total>
+ev_progress() {
+    local pct="$1" phase="$2" bytes="${3:-0}" total="${4:-0}" p
+    if [[ "$pct" =~ ^-?[0-9]+$ ]] && (( pct >= 0 )); then p="$pct"; else p="null"; fi
+    [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+    [[ "$total" =~ ^[0-9]+$ ]] || total=0
+    emit_raw "{\"type\":\"progress\",\"pct\":$p,\"phase\":\"$(_json_escape "$phase")\",\"bytes\":$bytes,\"total\":$total}"
+}
+ev_result()   {
+    local rc="$1" img="${ELIO_RESULT_IMAGE:-}" extra=""
+    [[ -n "$img" ]] && extra=",\"image\":\"$(_json_escape "$img")\""
+    emit_raw "{\"type\":\"result\",\"rc\":$rc$extra}"
+}
+
+# Confirmation gate shared by all destructive subcommands.
+#   --yes  -> always proceed
+#   --json -> emit a confirm event, read one line (y/Y) from stdin
+#   tty    -> interactive y/N prompt (unchanged behavior)
+confirm() {
+    local msg="$1" ans
+    [[ "$ASSUME_YES" == 1 ]] && return 0
+    if [[ "$JSON" == 1 ]]; then
+        emit_raw "{\"type\":\"confirm\",\"msg\":\"$(_json_escape "$msg")\"}"
+        IFS= read -r ans || ans=""
+    else
+        printf '%s\n続行しますか？ [y/N]: ' "$msg"
+        IFS= read -r ans || ans=""
+    fi
+    [[ "$ans" == "y" || "$ans" == "Y" ]]
+}
+
 log() { printf '[elio-backup] %s\n' "$*"; }
 err() { printf '[elio-backup] ERROR: %s\n' "$*" >&2; }
-die() { err "$1"; exit "${2:-1}"; }
+die() {
+    err "$1"
+    ev_error "$1" "${2:-1}"
+    exit "${2:-1}"
+}
 
 # Post-completion messages: stdout in CLI, file in GUI
 post_msg() {
@@ -44,7 +108,12 @@ cleanup() {
         rm -rf "$TMP_DIR"
     fi
 }
-trap cleanup EXIT
+_on_exit() {
+    local rc=$?
+    ev_result "$rc"
+    cleanup
+}
+trap _on_exit EXIT
 
 # --- SSH helper: all remote SSH calls go through this for connection reuse ---
 ssh_run() {
@@ -356,6 +425,26 @@ debug_proc() {
     fi
 }
 
+# Stream a block device to stdout in 64 MiB chunks, emitting progress events.
+# Chunked dd keeps the byte stream identical to a single dd while giving us an
+# accurate fraction (bytes read / device size), independent of the backend.
+copy_with_progress() {
+    local src="$1"
+    local total bs=$((64 * 1024 * 1024)) done_bytes=0
+    total="$(blockdev --getsize64 "$src" 2>/dev/null || echo 0)"
+    [[ "$total" =~ ^[0-9]+$ ]] || total=0
+    if (( total == 0 )); then
+        dd if="$src" bs=4M status=none
+        return
+    fi
+    while (( done_bytes < total )); do
+        dd if="$src" bs="$bs" count=1 skip=$(( done_bytes / bs )) status=none
+        done_bytes=$(( done_bytes + bs ))
+        (( done_bytes > total )) && done_bytes=$total
+        ev_progress $(( done_bytes * 100 / total )) "copy" "$done_bytes" "$total"
+    done
+}
+
 # --- Full backup ---
 do_full_backup() {
     local bdev="$1" image_base="$2"
@@ -367,16 +456,21 @@ do_full_backup() {
     mkdir -p "$(dirname "$cow_path")"
     r_mkdir "$(dirname "$image_full")"
 
+    ev_phase "snapshot"
     log "setup-snapshot (minor=$minor)..."
     elioctl setup-snapshot "$bdev" "$cow_path" "$minor" || { debug_proc; die "setup-snapshot に失敗しました" 5; }
 
+    ev_phase "copy"
     log "dd + 圧縮${BACKEND:+ ($BACKEND 転送)}中..."
     RPATH="$image_full"
-    dd if="/dev/elastio-snap$minor" bs=4M | eval "$COMPRESS_CMD" | r_write \
+    copy_with_progress "/dev/elastio-snap$minor" | eval "$COMPRESS_CMD" | r_write \
         || die "フルバックアップ（dd/圧縮/転送）に失敗しました" 5
 
+    ev_phase "finalize"
     log "transition-to-incremental..."
     elioctl transition-to-incremental "$minor" || { debug_proc; die "transition-to-incremental に失敗しました" 5; }
+    ELIO_RESULT_IMAGE="$image_full"
+    ev_progress 100 "done" 0 0
     log "完了: $image_full"
 }
 
@@ -397,13 +491,16 @@ do_incremental_backup() {
     log "transition-to-snapshot (minor=$minor)..."
     elioctl transition-to-snapshot "$new_cow_path" "$minor" || { debug_proc; die "transition-to-snapshot に失敗しました" 6; }
 
+    ev_phase "expand"
     log "イメージ展開中..."
     RPATH="$image_full"
     r_cat | eval "$DECOMPRESS_CMD" > "$raw" || die "イメージ展開に失敗しました" 6
 
+    ev_phase "merge"
     log "増分マージ中..."
     elastio-update-img "/dev/elastio-snap$minor" "$cow_path" "$raw" || die "elastio-update-img に失敗しました" 6
 
+    ev_progress -1 "recompress" 0 0
     log "再圧縮 + 転送中..."
     eval "$COMPRESS_CMD" < "$raw" | r_write_new || die "再圧縮/転送に失敗しました" 6
     r_mv_new
@@ -411,8 +508,11 @@ do_incremental_backup() {
     rm -f "$cow_path"
     mv "$new_cow_path" "$cow_path"
 
+    ev_phase "finalize"
     log "transition-to-incremental..."
     elioctl transition-to-incremental "$minor" || { debug_proc; die "transition-to-incremental に失敗しました" 6; }
+    ELIO_RESULT_IMAGE="$image_full"
+    ev_progress 100 "done" 0 0
     log "完了: $image_full"
 }
 
@@ -517,10 +617,8 @@ do_restore() {
     echo ""
 
     # Single confirmation for all
-    printf 'WARNING: 上記 %d 個のブロックデバイスの全データが上書きされます。\n続行しますか？ [y/N]: ' "${#pairs[@]}"
-    local ans
-    read -r ans
-    [[ "$ans" == "y" || "$ans" == "Y" ]] || { log "キャンセルしました"; exit 1; }
+    confirm "WARNING: 上記 ${#pairs[@]} 個のブロックデバイスの全データが上書きされます。" \
+        || { log "キャンセルしました"; exit 1; }
 
     # Execute all restores
     for i in "${!images[@]}"; do
@@ -533,6 +631,7 @@ do_restore() {
             ftp) ftp_check ;;
         esac
 
+        ev_progress $(( i * 100 / ${#pairs[@]} )) "restore" 0 0
         log "[$((i+1))/${#pairs[@]}] リストア: ${images[$i]} → ${bdevs[$i]}"
         if [[ -n "$shrink_size" ]]; then
             log "展開 + 縮小 ($shrink_size) + 書き込み中..."
@@ -548,6 +647,7 @@ do_restore() {
         fi
     done
     sync
+    ev_progress 100 "restore" 0 0
     log "全 ${#pairs[@]} 個のリストアが完了しました"
 }
 
@@ -562,13 +662,23 @@ elio-backup - elastio-snap によるブロックデバイス バックアップ/
   elio-backup [-p <port>] export [--boot mbr|efi|hybrid] -o <output> <image1> [image2 ...]
   elio-backup clone [--grow] [--verify] [--bs <size>] <src_disk> <dst_disk>
   elio-backup dup [--bs <size>] [--no-zero] [--verify] [--shrink <size>] <src>:<dst> [...]
-  elio-backup gui
-  elio-backup -h | --help
+   elio-backup gui [--frontend=zenity]
+   elio-backup -h | --help
 
 オプション:
   -p, -P <port>  SSH ポート番号（デフォルト: 22）
   -i <identity>  SSH 秘密鍵ファイルのパス
   -C <dir>       COW/一時ファイルの保存先ディレクトリ（デフォルト: /var/tmp）
+  -y, --yes      確認プロンプトをスキップして続行する（非対話向け）
+  --json         NDJSON イベントを stdout に出力する（人間可読ログは stderr へ）
+  --events-fd N  NDJSON イベントを fd N に出力する（--json と同等だが出力先を分離）
+  --pass-fd N    fd N から 1 行読み取り FTP パスワードとして使う（netrc/env の代替）
+
+  [フロントエンド / バックエンド分離]
+    コア（バックエンド）は UI を持たず、--json / --events-fd で NDJSON
+    イベント（hello/phase/progress/confirm/info/error/result）を出力する。
+    GUI は同じ口を読む差し替え可能なフロントエンド。仕様は
+    doc/elio-backup-protocol.md を参照。現行フロントエンド: zenity。
 
  引数:
   <block_device>   ソース/ターゲットのブロックデバイス
@@ -820,6 +930,7 @@ do_export() {
         local offset_bytes=$(( offset_sectors * sector_size ))
         local ext="${img##*.}"
 
+        ev_progress $(( i * 100 / ${#images[@]} )) "export" 0 0
         log "[$((i+1))/${#images[@]}] 書き込み: $img → sector $offset_sectors"
         parse_path "$img"
         local seek_mib=$(( offset_bytes / 1048576 ))
@@ -1043,15 +1154,14 @@ do_dup() {
     fi
 
     # Confirm
-    printf 'WARNING: 転送先の全データが上書きされます。\n続行しますか？ [y/N]: '
-    local ans
-    read -r ans
-    [[ "$ans" == "y" || "$ans" == "Y" ]] || { log "キャンセルしました"; exit 1; }
+    confirm "WARNING: 転送先の全データが上書きされます。" \
+        || { log "キャンセルしました"; exit 1; }
 
     # Execute each pair
     for i in "${!srcs[@]}"; do
         local src="${srcs[$i]}" dst="${dsts[$i]}"
         local src_size dst_size
+        ev_progress $(( i * 100 / ${#srcs[@]} )) "dup" 0 0
         src_size=$(blockdev --getsize64 "$src")
         dst_size=$(blockdev --getsize64 "$dst")
 
@@ -1235,10 +1345,8 @@ do_clone() {
     fi
     echo "========================================================="
     echo ""
-    printf 'WARNING: 転送先ディスク %s の全データが上書きされます。\n続行しますか？ [y/N]: ' "$dst"
-    local ans
-    read -r ans
-    [[ "$ans" == "y" || "$ans" == "Y" ]] || { log "キャンセルしました"; exit 1; }
+    confirm "WARNING: 転送先ディスク ${dst} の全データが上書きされます。" \
+        || { log "キャンセルしました"; exit 1; }
 
     # Lock devices
     mkdir -p "$LOCK_DIR"
@@ -1280,6 +1388,7 @@ do_clone() {
         for i in "${!src_parts[@]}"; do
             local s_part="${src_parts[$i]}" d_part="${dst_parts_arr[$i]:-}"
             [[ -b "$s_part" && -b "$d_part" ]] || continue
+            ev_progress $(( i * 100 / ${#src_parts[@]} )) "clone" 0 0
             log "  [$((i+1))/${#src_parts[@]}] $(basename "$s_part") → $(basename "$d_part")"
 
             local minor cow_path
@@ -1411,6 +1520,10 @@ GUI_LAST_DIR=""
 
 gui_init() {
     TMP_DIR="$(mktemp -d /tmp/elio-backup-gui.XXXXXX)"
+    # Absolute path to this script so frontends can re-invoke the backend CLI.
+    local _src="${BASH_SOURCE[0]}"
+    ELIO_SELF="$(cd -- "$(dirname -- "$_src")" && printf '%s/%s' "$PWD" "$(basename -- "$_src")")"
+    export ELIO_SELF
     # Generate SSH askpass script
     local askpass="$TMP_DIR/askpass.sh"
     cat > "$askpass" << 'EOF'
@@ -1554,6 +1667,53 @@ gui_progress_stop() {
     fi
 }
 
+# Run the backend CLI as a subprocess and render its NDJSON event stream in a
+# zenity progress dialog. This is the zenity *frontend*: it talks to the core
+# only through the event protocol (fd 3 -> stdout here), so it can be replaced
+# by a GTK/Qt frontend without touching the backend.
+#   $1 = dialog title ; $@ = backend CLI args
+# Sets ELIO_CORE_RC to the backend exit code reported by the 'result' event.
+gui_run_core() {
+    local title="$1"; shift
+    local zfifo="$TMP_DIR/zenin"
+    local logf="$TMP_DIR/core.log"
+    mkfifo "$zfifo"
+
+    ELIO_CORE_RC=1
+    zenity --progress --title="elio-backup" --text="$title" \
+        --percentage=0 --auto-close --no-cancel < "$zfifo" &
+    local zpid=$!
+    exec 9>"$zfifo"
+    rm -f "$zfifo"
+
+    local line field
+    while IFS= read -r line; do
+        case "$line" in
+            *'"type":"progress"'*)
+                field="${line#*\"pct\":}"; field="${field%%[!0-9]*}"
+                [[ -n "$field" ]] && printf '%s\n' "$field" >&9
+                ;;
+            *'"type":"phase"'*|*'"type":"info"'*)
+                field="${line#*\"msg\":}"
+                if [[ "$line" == *'"type":"phase"'* ]]; then
+                    field="${line#*\"name\":\"}"; field="${field%%\"*}"
+                else
+                    field="${line#*\"msg\":\"}"; field="${field%%\"*}"
+                fi
+                [[ -n "$field" ]] && printf '#%s\n' "$field" >&9
+                ;;
+            *'"type":"result"'*)
+                field="${line#*\"rc\":}"; field="${field%%[!0-9]*}"
+                [[ -n "$field" ]] && ELIO_CORE_RC="$field"
+                ;;
+        esac
+    done < <( FTP_PASS="${FTP_PASS:-}" "$ELIO_SELF" "$@" --events-fd=3 3>&1 >/dev/null 2>"$logf" )
+
+    exec 9>&-
+    wait "$zpid" 2>/dev/null || true
+    ELIO_CORE_LOG="$logf"
+}
+
 gui_show_post_msg() {
     if [[ -n "${ELIO_POST_MSG_FILE:-}" && -s "${ELIO_POST_MSG_FILE}" ]]; then
         local content
@@ -1668,12 +1828,15 @@ gui_do_backup() {
             ftp_check ;;
     esac
 
-    # Execute (subshell so that die/exit doesn't kill the GUI)
-    ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"
-    gui_progress_start "バックアップ中" "バックアップを実行しています..."
-    local rc=0
-    ( do_backup "$bdev" "$image_path" ) || rc=$?
-    gui_progress_stop
+    # Execute via the backend CLI (frontend/backend split: zenity frontend
+    # drives the core only through the NDJSON event protocol).
+    ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"; export ELIO_POST_MSG_FILE
+    local core_args=("$bdev" "$image_path" --yes)
+    [[ -n "$SSH_PORT" ]]     && core_args+=(-p "$SSH_PORT")
+    [[ -n "$SSH_IDENTITY" ]] && core_args+=(-i "$SSH_IDENTITY")
+    [[ -n "$COW_DIR" ]]      && core_args+=(-C "$COW_DIR")
+    gui_run_core "バックアップ中: $bdev" "${core_args[@]}"
+    local rc="${ELIO_CORE_RC:-1}"
 
     if [[ $rc -eq 0 ]]; then
         gui_info "elio-backup" "バックアップが完了しました:\n$image_path"
@@ -2073,6 +2236,7 @@ gui_do_todisk() {
 main() {
     # Pre-scan for global options anywhere in arguments
     local args=()
+    local json_stdout=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -p|-P) SSH_PORT="$2"; shift 2 ;;
@@ -2082,10 +2246,31 @@ main() {
             -i*)   SSH_IDENTITY="${1#-i}"; shift ;;
             -C)    COW_DIR="$2"; shift 2 ;;
             -C*)   COW_DIR="${1#-C}"; shift ;;
+            --json)            JSON=1; json_stdout=1; shift ;;
+            --events-fd)       JSON=1; EVENTS_FD="$2"; shift 2 ;;
+            --events-fd=*)     JSON=1; EVENTS_FD="${1#--events-fd=}"; shift ;;
+            --pass-fd)         PASS_FD="$2"; shift 2 ;;
+            --pass-fd=*)       PASS_FD="${1#--pass-fd=}"; shift ;;
+            -y|--yes)          ASSUME_YES=1; shift ;;
             *)     args+=("$1"); shift ;;
         esac
     done
     set -- "${args[@]}"
+
+    # --json: NDJSON events on stdout; shunt human stdout to stderr so fd 1 is
+    # a clean event stream for the frontend.
+    if [[ "$JSON" == 1 && "$json_stdout" == 1 ]]; then
+        exec 4>&1 1>&2
+        EVENTS_FD=4
+    fi
+    [[ "$JSON" == 1 && -z "$EVENTS_FD" ]] && EVENTS_FD=1
+
+    # Secret (FTP password) may be supplied on a dedicated fd instead of netrc/env.
+    if [[ -n "$PASS_FD" ]]; then
+        IFS= read -r FTP_PASS <&"$PASS_FD" || FTP_PASS=""
+    fi
+
+    ev_hello
 
     if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" || "$1" == "help" ]]; then
         usage
@@ -2093,8 +2278,20 @@ main() {
     fi
 
     if [[ "$1" == "gui" ]]; then
-        [[ $# -eq 1 ]] || die "gui サブコマンドは引数を取りません" 1
-        do_gui
+        shift
+        local frontend="${ELIO_FRONTEND:-zenity}"
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --frontend)    frontend="$2"; shift 2 ;;
+                --frontend=*)  frontend="${1#--frontend=}"; shift ;;
+                *) die "gui: 不明な引数: $1" 1 ;;
+            esac
+        done
+        case "$frontend" in
+            zenity) do_gui ;;
+            gtk|qt) die "フロントエンド '$frontend' はまだ実装されていません (現行: zenity)" 1 ;;
+            *) die "未知のフロントエンド: $frontend (利用可能: zenity)" 1 ;;
+        esac
     elif [[ "$1" == "restore" ]]; then
         [[ $# -ge 2 ]] || { usage >&2; exit 1; }
         do_restore "${@:2}"
@@ -2113,4 +2310,7 @@ main() {
     fi
 }
 
-main "$@"
+# Allow sourcing for tests without executing the CLI.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
