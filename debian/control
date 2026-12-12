@@ -42,4 +42,16 @@ Section: kernel
 Pre-Depends: dkms (>= 2.3)
 Depends: dkms (>= 2.3), make, ${misc:Depends}
 Description: DKMS sources for elastio-snap kernel module
- Kernel module source for elastio-snap managed by DKMS.
+  Kernel module source for elastio-snap managed by DKMS.
+
+Package: elio-backup
+Architecture: all
+Section: admin
+Depends: elastio-snap-utils (= ${binary:Version}),
+         ${misc:Depends}
+Recommends: zstd, qemu-utils, e2fsprogs
+Description: block-level backup tool for elastio-snap
+  elio-backup drives the elastio-snap kernel module to take full and
+  incremental live backups of block devices (backup, restore, clone, dup,
+  export). This package installs the elio-backup script together with its
+  documentation and the test scripts.

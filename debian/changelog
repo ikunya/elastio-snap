@@ -1,3 +1,10 @@
+elastio-snap (0.12.11-2) unstable; urgency=medium
+
+  * Add elio-backup package shipping the elio-backup tool, its documentation
+    (README.md, SPEC-*.md) and the test scripts.
+
+ -- AWASHIRO Ikuya <ikunya@gmail.com>  Sat, 12 Dec 2026 15:48:35 +0900
+
 elastio-snap (0.12.11-1) unstable; urgency=medium
 
   * Initial Debian packaging using dpkg-buildpackage
