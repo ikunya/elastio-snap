@@ -15,6 +15,7 @@ from gi.repository import Gtk, GLib, Pango  # noqa: E402
 
 import json  # noqa: E402
 import os  # noqa: E402
+import re  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
@@ -109,36 +110,56 @@ def backend_command():
     return [binpath]
 
 
-def _lsblk(types):
+def _lsblk():
     try:
         out = subprocess.run(
-            ["lsblk", "-b", "-n", "-l", "-o", "NAME,SIZE,FSTYPE,MOUNTPOINTS,TYPE"],
+            ["lsblk", "-b", "-n", "-P",
+             "-o", "NAME,SIZE,FSTYPE,MOUNTPOINTS,TYPE"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             universal_newlines=True, check=True, timeout=10,
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return []
+    return parse_lsblk(out)
+
+
+_PAIR = re.compile(r'(\w+)="([^"]*)"')
+
+
+def parse_lsblk(out):
+    """Parse `lsblk -P -o NAME,SIZE,FSTYPE,MOUNTPOINTS,TYPE` (key="value"
+    pairs, robust to empty fields) into dicts for partitions and disks."""
     devs = []
     for line in out.splitlines():
-        cols = line.split()
-        if len(cols) < 5 or cols[4] not in types:
+        kv = dict(_PAIR.findall(line))
+        typ = kv.get("TYPE", "")
+        if typ not in ("part", "disk"):
             continue
-        size = cols[1]
+        size = kv.get("SIZE", "0")
+        mp = kv.get("MOUNTPOINTS", "") or ""
+        # lsblk joins multiple mountpoints with an escaped \x0a; show the first.
+        first = mp.split("\\x0a")[0].split(",")[0]
         devs.append({
-            "dev": "/dev/" + cols[0],
+            "dev": "/dev/" + kv.get("NAME", ""),
             "size": int(size) if size.isdigit() else 0,
-            "fstype": "" if cols[2] in ("", "[none]") else cols[2],
-            "mount": "" if cols[3] in ("", "[none]") else cols[3].split(",")[0],
+            "fstype": kv.get("FSTYPE", ""),
+            "mount": first,
+            "type": typ,
         })
     return devs
 
 
 def list_partitions():
-    return _lsblk(("part",))
+    # Backup/restore/dup sources: partitions, plus whole disks that carry a
+    # filesystem or are mounted (e.g. /dev/nvme0n1 formatted ext4 with no
+    # partition table). Partitioned raw disks (no fs) are excluded; they belong
+    # in the clone/disk picker.
+    return [d for d in _lsblk()
+            if d["type"] == "part" or (d["fstype"] or d["mount"])]
 
 
 def list_disks():
-    return _lsblk(("disk",))
+    return [d for d in _lsblk() if d["type"] == "disk"]
 
 
 def human_size(nbytes):

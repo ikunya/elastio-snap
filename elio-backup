@@ -1542,18 +1542,26 @@ gui_save_dir() {
 }
 
 gui_list_partitions() {
-    # Output: "NAME<TAB>SIZE<TAB>FSTYPE<TAB>MOUNT" — partitions only
-    local dev size fstype mount
-    for dev in /dev/sd[a-z][0-9] /dev/sd[a-z][0-9][0-9] \
-               /dev/vd[a-z][0-9] /dev/vd[a-z][0-9][0-9] \
-               /dev/xvd[a-z][0-9] /dev/xvd[a-z][0-9][0-9] \
-               /dev/nvme[0-9]n[0-9]p[0-9] /dev/nvme[0-9]n[0-9]p[0-9][0-9]; do
-        [[ -b "$dev" ]] || continue
-        size="$(blockdev --getsize64 "$dev" 2>/dev/null)"
-        size="${size:+$(awk -v b="$size" 'BEGIN{printf "%.1fG", b/1073741824}')}"
-        fstype="$(blkid -o value -s TYPE "$dev" 2>/dev/null)"
-        mount="$(findmnt -nno TARGET "$dev" 2>/dev/null)"
-        printf "%s\t%s\t%s\t%s\n" "$dev" "${size:--}" "${fstype:--}" "${mount:--}"
+    # NAME<TAB>SIZE<TAB>FSTYPE<TAB>MOUNT — partitions, plus whole disks that
+    # carry a filesystem or are mounted (e.g. /dev/nvme0n1 formatted ext4 with
+    # no partition table). Raw partitioned disks (no fs) are left to clone.
+    local line name size fstype mp type sizeh mount
+    lsblk -b -n -P -o NAME,SIZE,FSTYPE,MOUNTPOINTS,TYPE 2>/dev/null |
+    while IFS= read -r line; do
+        name="$(sed -n 's/.*NAME="\([^"]*\)".*/\1/p' <<<"$line")"
+        type="$(sed -n 's/.*TYPE="\([^"]*\)".*/\1/p' <<<"$line")"
+        [[ -z "$name" ]] && continue
+        [[ "$type" != "part" && "$type" != "disk" ]] && continue
+        fstype="$(sed -n 's/.*FSTYPE="\([^"]*\)".*/\1/p' <<<"$line")"
+        mp="$(sed -n 's/.*MOUNTPOINTS="\([^"]*\)".*/\1/p' <<<"$line")"
+        [[ "$type" == "disk" && -z "$fstype" && -z "$mp" ]] && continue
+        size="$(sed -n 's/.*SIZE="\([^"]*\)".*/\1/p' <<<"$line")"
+        sizeh="-"
+        if [[ "$size" =~ ^[0-9]+$ && "$size" -gt 0 ]]; then
+            sizeh="$(awk -v b="$size" 'BEGIN{printf "%.1fG", b/1073741824}')"
+        fi
+        mount="${mp%%\\x0a*}"   # first mountpoint only (lsblk joins multiples with \x0a)
+        printf "%s\t%s\t%s\t%s\n" "/dev/$name" "$sizeh" "${fstype:--}" "${mount:--}"
     done
 }
 
