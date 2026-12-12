@@ -6,7 +6,7 @@ Linux カーネルモジュール (COW スナップショットドライバ) と
 
 ```
 elastio-snap/
-├── elio-backup                    # バックアップツール (bash スクリプト)
+├── elio-backup                    # バックアップツール (bash: コア + zenity フロント)
 ├── src/                           # カーネルモジュール (COW スナップショットドライバ)
 │   ├── main.c                     #   モジュール本体
 │   └── elastio-snap.h             #   uapi / 共通ヘッダ
@@ -14,22 +14,25 @@ elastio-snap/
 ├── utils/update-img.c             # 増分マージツール (elastio-update-img)
 ├── lib/                           # ユーザランドライブラリ (libelastio-snap)
 ├── debian/                        # .deb パッケージング (debhelper / dpkg-buildpackage)
+├── dist/                          # RPM spec と distro 配布スクリプト
+├── tests/                         # テスト (elio-backup-test, elio-test.sh, python)
 │
 ├── README.md                      # このファイル
-├── README.orig.md                 # 元々のカーネルモジュール説明 (英語)
-├── INSTALL.md                     # カーネルモジュールのビルド/インストール手順
-├── BUILDING-PACKAGE.md            # .deb パッケージのビルド手順
-├── LICENSING.md                   # ライセンス
+├── INSTALL.md                     # [elastio-snap] モジュールのビルド/インストール (英語・原典)
+├── BUILDING-PACKAGE.md            # [elastio-snap] パッケージのビルド手順
+├── LICENSING.md                   # [elastio-snap] ライセンス
+├── README.orig.md                 # [elastio-snap] 元々のモジュール説明 (英語)
+├── doc/                           # [elastio-snap] 元からのドキュメント
+│   ├── STRUCTURE.md               #   .elastio COW ファイルの構造
+│   ├── elioctl.8.md               #   elioctl マニュアルページ
+│   └── elastio-update-img.8.md    #   elastio-update-img マニュアルページ
 │
-├── SPEC-elio-backup.md            # elio-backup 仕様書 (メイン)
-├── SPEC-elio-backup-gui.md        # elio-backup GUI 仕様書
-├── SPEC-elio-backup-tests.md      # elio-backup 自動テスト仕様書
-│
-└── doc/
-    ├── STRUCTURE.md               # .elastio COW ファイルの構造
-    ├── elioctl.8.md               # elioctl マニュアルページ
-    └── elastio-update-img.8.md    # elastio-update-img マニュアルページ
+└── doc-elio-backup/               # elio-backup 用ドキュメント（下記一覧）
 ```
+
+`[elastio-snap]` 印のファイルは元のリポジトリ由来のもので、本フォークでは
+場所・名前を変えていない。`elio-backup` 用の新規ドキュメントだけが
+`doc-elio-backup/` にまとまっている。
 
 ## elio-backup
 
@@ -45,7 +48,8 @@ elastio-snap を利用したブロックデバイス用バックアップツー�
 | `clone` | ディスク全体を複製 (GPT + 全パーティション) | `elio-backup clone --grow /dev/sda /dev/sdb` |
 | `dup` | パーティションを別デバイスにコピー | `elio-backup dup /dev/sda1:/dev/sdb1` |
 | `export` | VM 用ディスクイメージ作成 | `elio-backup export -o disk.qcow2 sda1.img.zst sda2.img.zst` |
-| `gui` | zenity GUI | `elio-backup gui` |
+| `gui` | GUI 起動（既定は zenity） | `elio-backup gui` |
+| `elio-backup-test` | 自動テストスイート | `sudo elio-backup-test` |
 
 ### 主な機能
 
@@ -57,7 +61,7 @@ elastio-snap を利用したブロックデバイス用バックアップツー�
 - **ディスククローン (`clone`)**: パーティションテーブル込みでディスク全体を複製、`--grow` で自動拡張
 - **VM エクスポート (`export`)**: GPT + ブートパーティション付きのディスクイメージを作成
 
-詳細: [SPEC-elio-backup.md](SPEC-elio-backup.md)
+詳細: [doc-elio-backup/spec.md](doc-elio-backup/spec.md)
 
 ## カーネルモジュール (elastio-snap.ko)
 
@@ -72,19 +76,29 @@ Windows の VSS (Volume Shadow Copy Service) に相当する。
 
 ## ドキュメント
 
+### elio-backup (`doc-elio-backup/`)
+
 | ファイル | 内容 |
 |---------|------|
-| [INSTALL.md](INSTALL.md) | カーネルモジュールのビルド/インストール |
-| [BUILDING-PACKAGE.md](BUILDING-PACKAGE.md) | .deb パッケージのビルド (Ubuntu/Debian) |
-| [SPEC-elio-backup.md](SPEC-elio-backup.md) | elio-backup 完全仕様書 (backup/restore/dup/export/shrink/remote) |
-| [SPEC-elio-backup-gui.md](SPEC-elio-backup-gui.md) | GUI (zenity) の操作フロー仕様 |
-| [SPEC-elio-backup-tests.md](SPEC-elio-backup-tests.md) | elio-backup-test 自動テストスイートの仕様 |
+| [doc-elio-backup/spec.md](doc-elio-backup/spec.md) | elio-backup 完全仕様書 (backup/restore/dup/export/shrink/remote) |
+| [doc-elio-backup/gui.md](doc-elio-backup/gui.md) | GUI (zenity) の操作フロー仕様 |
+| [doc-elio-backup/tests.md](doc-elio-backup/tests.md) | elio-backup-test 自動テストスイートの仕様 |
+| [doc-elio-backup/protocol.md](doc-elio-backup/protocol.md) | バックエンド／フロントエンド間 NDJSON イベント契約 |
+
+### elastio-snap（元のリポジトリ由来・未変更）
+
+| ファイル | 内容 |
+|---------|------|
+| [INSTALL.md](INSTALL.md) | モジュールのビルド/インストール |
+| [BUILDING-PACKAGE.md](BUILDING-PACKAGE.md) | .deb / .rpm パッケージのビルド |
 | [doc/STRUCTURE.md](doc/STRUCTURE.md) | .elastio COW ファイルのバイナリ構造 |
 | [doc/elioctl.8.md](doc/elioctl.8.md) | elioctl コマンドリファレンス |
 | [doc/elastio-update-img.8.md](doc/elastio-update-img.8.md) | elastio-update-img コマンドリファレンス |
 | [LICENSING.md](LICENSING.md) | ライセンス (GPL) |
 
 ## 素早く試す
+
+通常の使い方（次の手順）は従来どおりで変わらない。
 
 ```bash
 # 1. パッケージインストール (またはソースビルド: BUILDING-PACKAGE.md 参照)
@@ -104,4 +118,22 @@ sudo elio-backup dup /dev/sda1:/dev/sdb1 /dev/sda2:/dev/sdb2
 
 # 6. GUI
 sudo elio-backup gui
+
+# テストスイート（要 root・専用ブロックデバイス）
+sudo elio-backup-test
 ```
+
+## 開発者向け: バックエンド／フロントエンド分離
+
+`elio-backup` は特権コア（バックエンド）と GUI（フロントエンド）を NDJSON
+イベント契約で分離した。コアに `-y/--yes`、`--json` / `--events-fd N`、
+`--pass-fd N` を渡すと対話不要で機械可読になり、GUI はその口を読む差し替え
+可能な実装になった（既定は `gui --frontend=zenity`）。
+
+```bash
+# コアをヘッドレスで走らせ、進捗イベントだけを拾う例
+sudo elio-backup /dev/sda1 /backups/sda1.img --yes --json
+```
+
+契約の詳細とフロントエンド追加手順は [doc-elio-backup/protocol.md](doc-elio-backup/protocol.md) を参照。
+**通常ユーザの起動方法や既存テスト（`elio-test.sh`, `elio-backup-test`）の使い方は変わらない。**

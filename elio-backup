@@ -25,7 +25,7 @@ COMPRESS_CMD=""
 DECOMPRESS_CMD=""
 EXT=""
 
-# --- Backend/frontend contract (see doc/elio-backup-protocol.md) ---
+# --- Backend/frontend contract (see doc-elio-backup/protocol.md) ---
 JSON=0                 # emit machine-readable NDJSON events
 ASSUME_YES=0           # --yes: never prompt for confirmation
 EVENTS_FD=""           # fd that NDJSON events are written to when JSON=1
@@ -678,7 +678,7 @@ elio-backup - elastio-snap によるブロックデバイス バックアップ/
     コア（バックエンド）は UI を持たず、--json / --events-fd で NDJSON
     イベント（hello/phase/progress/confirm/info/error/result）を出力する。
     GUI は同じ口を読む差し替え可能なフロントエンド。仕様は
-    doc/elio-backup-protocol.md を参照。現行フロントエンド: zenity。
+    doc-elio-backup/protocol.md を参照。現行フロントエンド: zenity。
 
  引数:
   <block_device>   ソース/ターゲットのブロックデバイス
@@ -823,7 +823,7 @@ elio-backup - elastio-snap によるブロックデバイス バックアップ/
   10 リストア元イメージ不存在 / 拡張子不明
   11 SSH 接続失敗
 
-詳細: SPEC-elio-backup.md を参照
+ 詳細: doc-elio-backup/spec.md を参照
 EOF
 }
 

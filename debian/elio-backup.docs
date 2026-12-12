@@ -1,4 +1,4 @@
 README.md
-SPEC-elio-backup.md
-SPEC-elio-backup-gui.md
-SPEC-elio-backup-tests.md
+doc-elio-backup/spec.md
+doc-elio-backup/gui.md
+doc-elio-backup/tests.md
