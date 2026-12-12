@@ -17,6 +17,7 @@ import json  # noqa: E402
 import os  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
+import sys  # noqa: E402
 
 APP_ID = "com.github.elio.backup.gui"
 INDICATOR_ID = "com.github.elio.backup"
@@ -552,15 +553,37 @@ class App(Gtk.Application):
         return True
 
 
+MISSING_IND_MSG = (
+    "AppIndicator3 がインストールされていないため、常駐アイコンを起動できません。\n"
+    "次をインストールして再実行してください:\n"
+    "  sudo apt install gir1.2-ayatanaappindicator3-0.1"
+)
+
+
+def _fatal_error(message):
+    """Show the problem as a modal dialog when a display is available,
+    otherwise print to stderr. Returns True if a dialog was shown."""
+    try:
+        ok, _ = Gtk.init_check(None)
+    except Exception:
+        ok = False
+    if not ok:
+        return False
+    dlg = Gtk.MessageDialog(modal=True, message_type=Gtk.MessageType.ERROR,
+                            buttons=Gtk.ButtonsType.OK, text="elio-backup")
+    dlg.format_secondary_text(message)
+    dlg.run()
+    dlg.destroy()
+    return True
+
+
 def main():
     if IND is None:
-        import sys
-        sys.stderr.write(
-            "警告: AppIndicator3 がありません。tray アイコン無しでウィンドウのみ起動します "
-            "(gir1.2-ayatanaappindicator3-0.1 を導入してください)。\n")
+        sys.stderr.write("エラー: " + MISSING_IND_MSG + "\n")
+        _fatal_error(MISSING_IND_MSG)
+        return 1
     return App().run(None)
 
 
 if __name__ == "__main__":
-    import sys
     sys.exit(main())
