@@ -11,7 +11,7 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-me=$(basename $0)
+me=$(basename "$0")
 filesystems=(ext2 ext3 ext4 xfs)
 test_devices=()
 
@@ -89,10 +89,10 @@ if ! pip3 list 2>/dev/null | grep -q cffi ; then
 fi
 
 echo
-echo "elastio-snap: $(git rev-parse --short HEAD)"
+echo "elastio-snap: $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 echo "kernel: $(uname -r)"
 echo "filesystem: $([ -n "$TEST_FS" ] && echo $TEST_FS || echo ext4 )"
-echo "gcc: $(gcc --version | awk 'NR==1 {print $3}')"
+echo "gcc: $(gcc --version 2>/dev/null | awk 'NR==1 {print $3}')"
 echo "bash: ${BASH_VERSION}"
 echo "python: $(python3 --version)"
 echo
