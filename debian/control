@@ -62,13 +62,15 @@ Section: admin
 Depends: elio-backup (= ${binary:Version}),
          python3,
          python3-gi,
-         gir1.2-gtk-4.0,
+         gir1.2-gtk-3.0,
+         gir1.2-ayatanaappindicator3-0.1,
          gir1.2-notify-0.7,
          pkexec,
          util-linux,
          ${misc:Depends}
-Description: GTK4 graphical frontend for elio-backup
-  A PyGObject (GTK4) front end for elio-backup. It runs as an unprivileged
-  user, drives the elio-backup backend through its NDJSON event protocol and
-  elevates the actual work via pkexec, showing live progress and desktop
-  notifications.
+Recommends: gnome-shell-extension-appindicator
+Description: GTK3 graphical frontend for elio-backup
+  A PyGObject (GTK3) front end for elio-backup with a resident
+  AppIndicator icon in the shell. It runs as an unprivileged user, drives
+  the elio-backup backend through its NDJSON event protocol and elevates
+  the actual work via pkexec, mirroring progress on the tray icon.

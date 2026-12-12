@@ -143,10 +143,13 @@ sudo elio-backup /dev/sda1 /backups/sda1.img --yes --json
 | 起動 | 実体 | 権限 |
 |------|------|------|
 | `elio-backup gui` | zenity（既定） | `sudo elio-backup gui`（全体 root） |
-| `elio-backup gui --frontend=gtk` / `elio-backup-gui` | PyGObject (GTK4) | **一般ユーザーで実行**。操作時のみ pkexec で昇格 |
+| `elio-backup gui --frontend=gtk` / `elio-backup-gui` | PyGObject (GTK3) | **一般ユーザーで実行**。操作時のみ pkexec で昇格 |
 
-GTK フロントエンド（`elio-backup-gui`）はパーティション一覧・保存先指定・
-実時間進捗（プログレスバー）・完了/失敗の通知を出す。Wayland 対応のため
+GTK フロントエンド（`elio-backup-gui`）は **AppIndicator3 の常駐アイコン**を持つかつ、
+パーティション一覧・保存先指定・実時間進捗・完了/失敗の通知を出す。常駐アイコンは
+StatusNotifierItem で、これを提供する AppIndicator3 が GTK3 由来のため
+GTK3 実装になっている（GTK4 と同一プロセスに共存不可）。Ubuntu の
+`ubuntu-appindicators` シェル拡張がトレイ領域を描画する。Wayland 対応のため
 **sudo せず通常ユーザーで**起動し、root 権限の作業は pkexec で行う。
 GTK 版は当面 backup フローのみ対応（restore/clone/dup/export は zenity 経由）。
 
