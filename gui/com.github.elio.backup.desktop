@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=elio-backup
+Name[ja]=elio バックアップ
+GenericName=Block device backup
+GenericName[ja]=ブロックデバイスバックアップ
+Comment=Back up block devices with elastio-snap
+Comment[ja]=elastio-snap でブロックデバイスをバックアップ
+Exec=elio-backup-gui
+Icon=com.github.elio.backup
+Terminal=false
+Categories=System;FileTools;
+Keywords=backup;snapshot;elastio;disk;restore;
+StartupWMClass=elio-backup-gui

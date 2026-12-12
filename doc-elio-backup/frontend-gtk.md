@@ -39,6 +39,18 @@ root で起動した場合は警告を出す。
 旨の確認を、トレイの「終了」を選ぶと「中止して終了してよいか」の確認を出す。
 窓を閉じるとアイコンに格納され、処理は継続する。
 
+## アイコン
+
+- トレイ（常駐）: シンボリックアイコン `com.github.elio.backup-symbolic`
+  （16px・単色・透過）。GNOME のトップバーで明暗に自動追従する。
+- 起動/アプリ: カラーアイコン `com.github.elio.backup`（48px 対応・拡大可能）。
+  `.desktop` の `Icon=` とウィンドウに使用。
+- 出所: `gui/icons/hicolor/{symbolic,scalable}/apps/`。インストール後は hicolor テーマ
+  に入り、アイコンキャッシュは dpkg トリガで更新される。ビルド前から試す場合は
+  開発ツリーの `gui/icons` を `set_icon_theme_path()` で追加する。
+- `.desktop`: `gui/com.github.elio.backup.desktop`（`desktop-file-validate` 合格）。
+  `Exec=elio-backup-gui`, `StartupWMClass=elio-backup-gui`。
+
 ## 対応 Ubuntu バージョン
 
 実コードが使う版依存要素（f-string=Python 3.6、`Gtk.ListBox`/`xalign`=GTK3 ≥ 3.16、

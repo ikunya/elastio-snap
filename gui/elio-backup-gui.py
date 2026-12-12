@@ -21,6 +21,8 @@ import sys  # noqa: E402
 
 APP_ID = "com.github.elio.backup.gui"
 INDICATOR_ID = "com.github.elio.backup"
+APP_ICON = "com.github.elio.backup"           # .desktop launcher icon
+TRAY_ICON = "com.github.elio.backup-symbolic"  # GNOME symbolic tray icon
 
 try:  # silence libayatana-appindicator's "deprecated" notice
     GLib.log_set_handler("libayatana-appindicator",
@@ -560,10 +562,18 @@ class Tray:
             return
         try:
             self.indicator = IND.Indicator.new(
-                INDICATOR_ID, "drive-harddisk", IND.IndicatorCategory.APPLICATION_STATUS)
+                INDICATOR_ID, TRAY_ICON, IND.IndicatorCategory.APPLICATION_STATUS)
         except Exception:
             self.indicator = None
             return
+        # When run from the source tree, teach the indicator where our icons
+        # live so the symbolic resolves before the package is installed.
+        icons = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
+        if os.path.isdir(os.path.join(icons, "hicolor")):
+            try:
+                self.indicator.set_icon_theme_path(icons)
+            except Exception:
+                pass
         # new(id, icon_name, category) does NOT set visibility; the default
         # status is PASSIVE (hidden). We must set ACTIVE for the icon to show.
         self.indicator.set_status(IND.IndicatorStatus.ACTIVE)
@@ -635,6 +645,7 @@ class App(Gtk.Application):
             self.window = Gtk.ApplicationWindow(application=self)
             self.window.set_title("elio-backup")
             self.window.set_default_size(520, -1)   # compact: hug content height
+            self.window.set_icon_name(APP_ICON)     # full-colour app icon for the window
             self.view = JobView(interactive=True)
             self.window.add(self.view)
             self.tray = Tray(self, self.window, self.view)
@@ -672,6 +683,8 @@ def main():
         sys.stderr.write("エラー: %s\n  %s\n" % (MISSING_IND_BODY, MISSING_IND_CMD))
         _fatal_error(MISSING_IND_BODY, MISSING_IND_CMD)
         return 1
+    # WM_CLASS instance so the .desktop StartupWMClass matches the running app.
+    GLib.set_prgname("elio-backup-gui")
     return App().run(None)
 
 

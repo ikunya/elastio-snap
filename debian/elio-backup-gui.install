@@ -1,2 +1,5 @@
 gui/elio-backup-gui     usr/bin
 gui/elio-backup-gui.py usr/share/elio-backup/
+gui/com.github.elio.backup.desktop usr/share/applications/
+gui/icons/hicolor/scalable/apps/com.github.elio.backup.svg        usr/share/icons/hicolor/scalable/apps/
+gui/icons/hicolor/symbolic/apps/com.github.elio.backup-symbolic.svg usr/share/icons/hicolor/symbolic/apps/
