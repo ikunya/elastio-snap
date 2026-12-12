@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=elio-backup
-Name[ja]=elio バックアップ
+Name=Elio Backup GTK
+Name[ja]=ElioバックアップGTK
 GenericName=Block device backup
 GenericName[ja]=ブロックデバイスバックアップ
 Comment=Back up block devices with elastio-snap

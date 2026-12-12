@@ -643,7 +643,7 @@ class App(Gtk.Application):
     def do_activate(self):
         if self.window is None:
             self.window = Gtk.ApplicationWindow(application=self)
-            self.window.set_title("elio-backup")
+            self.window.set_title("Elio バックアップ")
             self.window.set_default_size(520, -1)   # compact: hug content height
             self.window.set_icon_name(APP_ICON)     # full-colour app icon for the window
             self.view = JobView(interactive=True)
