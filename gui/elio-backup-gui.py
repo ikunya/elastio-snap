@@ -233,6 +233,7 @@ class JobView(Gtk.Box):
         self._pulse_src = None
         self.on_status = None        # tray hooks
         self.on_state = None
+        self.on_quit = None          # set by App; performs quit (with confirm)
 
         self.set_border_width(12)
         self._build_ui()
@@ -286,14 +287,25 @@ class JobView(Gtk.Box):
         self.pack_start(self.progressbar, False, False, 0)
 
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        actions.set_halign(Gtk.Align.END)
         self.run_btn = Gtk.Button(label="実行")
         self.run_btn.connect("clicked", self.on_run)
         self.cancel_btn = Gtk.Button(label="中止")
         self.cancel_btn.set_sensitive(False)
         self.cancel_btn.connect("clicked", self.on_cancel)
-        actions.pack_start(self.run_btn, False, False, 0)
-        actions.pack_start(self.cancel_btn, False, False, 0)
+        self.quit_btn = Gtk.Button(label="終了")
+        self.quit_btn.connect("clicked", self._on_quit)
+        for b in (self.run_btn, self.cancel_btn, self.quit_btn):
+            actions.pack_start(b, False, False, 0)
         self.pack_start(actions, False, False, 0)
+
+    def _on_quit(self, _button=None):
+        if self.on_quit:
+            self.on_quit()
+        else:
+            top = self.get_toplevel()
+            if top is not None:
+                top.destroy()
 
     def current_op(self):
         return self.op.get_active_id() or "backup"
@@ -623,21 +635,12 @@ class Tray:
         show = Gtk.MenuItem(label="開く…")
         show.connect("activate", lambda _m: self._present())
         quit_ = Gtk.MenuItem(label="終了")
-        quit_.connect("activate", lambda _m: self._quit())
+        quit_.connect("activate", lambda _m: self.app.request_quit())
         for item in (self.status_item, Gtk.SeparatorMenuItem(), show,
                      Gtk.SeparatorMenuItem(), quit_):
             menu.append(item)
         menu.show_all()
         return menu
-
-    def _quit(self):
-        # Warn before quitting mid-operation; terminate the child if confirmed.
-        if self.view.state == "running":
-            if not ask_yes_no(self.window,
-                              "実行中です。中止して終了しますか？", yes="_中止して終了"):
-                return
-            self.view.on_cancel()
-        self.app.quit()
 
     def _present(self):
         self.window.show_all()
@@ -680,11 +683,20 @@ class App(Gtk.Application):
             self.window.set_default_size(520, -1)   # compact: hug content height
             self.window.set_icon_name(APP_ICON)     # full-colour app icon for the window
             self.view = JobView(interactive=True)
+            self.view.on_quit = self.request_quit
             self.window.add(self.view)
             self.tray = Tray(self, self.window, self.view)
             self.window.connect("delete-event", self._on_delete)
         self.window.show_all()
         self.window.present()
+
+    def request_quit(self):
+        # Shared by the tray "終了" and the window's 終了 button.
+        if self.view and self.view.state == "running":
+            if not ask_yes_no(self.window, "実行中です。中止して終了しますか？", yes="_中止して終了"):
+                return
+            self.view.on_cancel()
+        self.quit()
 
     def _on_delete(self, *_):
         # Closing hides to the resident icon; the operation keeps running in
