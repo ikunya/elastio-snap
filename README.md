@@ -148,7 +148,8 @@ sudo elio-backup /dev/sda1 /backups/sda1.img --yes --json
 
 GTK フロントエンド（`elio-backup-gui`）は **AppIndicator3 の常駐アイコン**を持ち、
 backup / restore / dup / clone / export のいずれも、実行中はアイコンを
-`ATTENTION`（注意）に切り替えて進捗をラベル表示する。Ubuntu の
+`ATTENTION`（注意）に切り替える。進捗の文字は GNOME HIG に従いパネルには出さず、
+アイコンのメニュー内の読み取り専用表示で確認できる。Ubuntu の
 `ubuntu-appindicators` シェル拡張がトレイ領域を描画する。Wayland 対応のため
 **sudo せず通常ユーザーで**起動し、root 権限の作業は pkexec で行う。
 詳細・対応 Ubuntu バージョンは [doc-elio-backup/frontend-gtk.md](doc-elio-backup/frontend-gtk.md) を参照。

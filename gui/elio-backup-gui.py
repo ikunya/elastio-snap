@@ -531,19 +531,23 @@ class Tray:
         # status is PASSIVE (hidden). We must set ACTIVE for the icon to show.
         self.indicator.set_status(IND.IndicatorStatus.ACTIVE)
         self.indicator.set_menu(self._build_menu())
-        self.indicator.set_label(" elio", "elio-backup")
         self.view.on_status = self._on_status
         self.view.on_state = self._on_state
 
     def _build_menu(self):
         menu = Gtk.Menu()
+        # GNOME HIG: the panel shows only the icon. Status text lives in a
+        # read-only menu item (insensitive), not as an icon label.
+        self.status_item = Gtk.MenuItem(label="待機中")
+        self.status_item.set_sensitive(False)
         show = Gtk.MenuItem(label="開く…")
         show.connect("activate", lambda _m: self._present())
         run = Gtk.MenuItem(label="実行")
         run.connect("activate", lambda _m: self.view.on_run())
         quit_ = Gtk.MenuItem(label="終了")
         quit_.connect("activate", lambda _m: self.app.quit())
-        for item in (show, run, Gtk.SeparatorMenuItem(), quit_):
+        for item in (self.status_item, Gtk.SeparatorMenuItem(), show, run,
+                     Gtk.SeparatorMenuItem(), quit_):
             menu.append(item)
         menu.show_all()
         return menu
@@ -552,10 +556,12 @@ class Tray:
         self.window.show_all()
         self.window.present()
 
+    def _set_status_item(self, text):
+        if getattr(self, "status_item", None):
+            self.status_item.set_label(text if len(text) <= 48 else text[:47] + "…")
+
     def _on_status(self, text):
-        if self.indicator:
-            txt = text if len(text) <= 12 else (text[:11] + "…")
-            self.indicator.set_label(" " + txt, "elio-backup")
+        self._set_status_item(text)
 
     def _on_state(self, state):
         if not self.indicator:
@@ -564,13 +570,13 @@ class Tray:
             self.indicator.set_status(IND.IndicatorStatus.ATTENTION)
         elif state == "done":
             self.indicator.set_status(IND.IndicatorStatus.ACTIVE)
-            self.indicator.set_label(" 完了", "elio-backup 完了")
+            self._set_status_item("完了")
         elif state == "error":
             self.indicator.set_status(IND.IndicatorStatus.ATTENTION)
-            self.indicator.set_label(" 失敗", "elio-backup エラー")
+            self._set_status_item("失敗")
         else:
             self.indicator.set_status(IND.IndicatorStatus.ACTIVE)
-            self.indicator.set_label(" elio", "elio-backup")
+            self._set_status_item("待機中")
 
 
 class App(Gtk.Application):
