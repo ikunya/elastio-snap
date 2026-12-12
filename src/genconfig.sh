@@ -107,8 +107,10 @@ if [ ! -f "$SYSTEM_MAP_FILE" ] || [ $(cat "$SYSTEM_MAP_FILE" | wc -l) -lt 10 ]; 
 			# If this is not an upgrade, fallback to kallsyms
 			SYSTEM_MAP_FILE="/proc/kallsyms"
 			if [ "$EUID" -ne 0 ]; then
-				echo "Run 'make' command as sudo or root. Otherwise it is not possible to get addresses from the $SYSTEM_MAP_FILE"
-				exit 1
+				echo "WARNING: Cannot read symbol map (need root for /boot/System.map or /proc/kallsyms)."
+				echo "         Generating stub kernel-config.h (symbol addresses set to 0)."
+				echo "         This is fine for userspace builds; DKMS will regenerate at install time."
+				SYSTEM_MAP_FILE=""
 			fi
 		fi
 	fi
@@ -155,7 +157,11 @@ while read SYMBOL_NAME; do
 
 	echo "performing $SYMBOL_NAME lookup"
 	MACRO_NAME="$(echo ${SYMBOL_NAME} | awk '{print toupper($0)}')_ADDR"
-	SYMBOL_ADDR=$(grep " ${SYMBOL_NAME}$" "${SYSTEM_MAP_FILE}" | awk '{print $1}')
+	if [ -n "$SYSTEM_MAP_FILE" ]; then
+		SYMBOL_ADDR=$(grep " ${SYMBOL_NAME}$" "${SYSTEM_MAP_FILE}" | awk '{print $1}')
+	else
+		SYMBOL_ADDR=""
+	fi
 	if [ -z "$SYMBOL_ADDR" ]; then
 		SYMBOL_ADDR="0"
 	fi
