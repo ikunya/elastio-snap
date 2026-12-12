@@ -634,7 +634,7 @@ class App(Gtk.Application):
         if self.window is None:
             self.window = Gtk.ApplicationWindow(application=self)
             self.window.set_title("elio-backup")
-            self.window.set_default_size(560, 360)
+            self.window.set_default_size(520, -1)   # compact: hug content height
             self.view = JobView(interactive=True)
             self.window.add(self.view)
             self.tray = Tray(self, self.window, self.view)
