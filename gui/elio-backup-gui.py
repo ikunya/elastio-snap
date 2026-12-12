@@ -81,6 +81,15 @@ OPERATIONS = [
 ]
 OP = {o[0]: o for o in OPERATIONS}
 
+# 操作の簡易ヘルプ（選択に応じて表示）
+OP_HELP = {
+    "backup": "ブロックデバイスを圧縮してバックアップ（初回=フル、以降=増分）",
+    "restore": "バックアップイメージをブロックデバイスへ書き戻す",
+    "dup": "パーティションを別のデバイスへ直接コピー（圧縮なし）",
+    "clone": "ディスク全体を複製（パーティションテーブル＋全パーティション）",
+    "export": "パーティションイメージを VM 用ディスクイメージに統合",
+}
+
 
 def backend_bin():
     env = os.environ.get("ELIO_BACKUP_BIN")
@@ -238,6 +247,12 @@ class JobView(Gtk.Box):
         row.pack_start(self.op, True, True, 0)
         self.pack_start(row, False, False, 0)
 
+        self.help_lbl = Gtk.Label(label="", xalign=0)
+        self.help_lbl.set_line_wrap(True)
+        self.help_lbl.set_valign(Gtk.Align.START)
+        self.help_lbl.get_style_context().add_class("dim-label")
+        self.pack_start(self.help_lbl, False, False, 0)
+
         self.src_label = Gtk.Label(label="", xalign=0)
         self.pack_start(self.src_label, False, False, 0)
         self.src = Gtk.Entry()
@@ -283,6 +298,7 @@ class JobView(Gtk.Box):
 
     def _on_op_changed(self):
         _, _l, sk, sl, dk, dl, _d, _fn = OP[self.current_op()]
+        self.help_lbl.set_text(OP_HELP.get(self.current_op(), ""))
         self.src_label.set_text(sl)
         self.dst_label.set_text(dl)
         self._src_kind, self._dst_kind = sk, dk
