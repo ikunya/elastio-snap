@@ -186,6 +186,27 @@ def text_dialog(title, body, command=None, mtype=Gtk.MessageType.INFO, transient
     return True
 
 
+def ask_yes_no(parent, body, yes="_OK", no="_キャンセル",
+               mtype=Gtk.MessageType.WARNING):
+    """Modal yes/no prompt. Default (and no-display fallback) is the safe
+    side: cancelled/True is not chosen implicitly. Returns True only on 'yes'."""
+    try:
+        ok, _ = Gtk.init_check(None)
+    except Exception:
+        ok = False
+    if not ok:
+        return False
+    dlg = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=mtype,
+                            buttons=Gtk.ButtonsType.NONE, text="確認")
+    dlg.format_secondary_text(body)
+    dlg.add_button(no, Gtk.ResponseType.CANCEL)
+    yes_btn = dlg.add_button(yes, Gtk.ResponseType.OK)
+    dlg.set_default_response(Gtk.ResponseType.CANCEL)   # safe default
+    result = dlg.run() == Gtk.ResponseType.OK
+    dlg.destroy()
+    return result
+
+
 class JobView(Gtk.Box):
     """Operation chooser + backend driver. Testable headless (no pickers)."""
 
@@ -542,15 +563,22 @@ class Tray:
         self.status_item.set_sensitive(False)
         show = Gtk.MenuItem(label="開く…")
         show.connect("activate", lambda _m: self._present())
-        run = Gtk.MenuItem(label="実行")
-        run.connect("activate", lambda _m: self.view.on_run())
         quit_ = Gtk.MenuItem(label="終了")
-        quit_.connect("activate", lambda _m: self.app.quit())
-        for item in (self.status_item, Gtk.SeparatorMenuItem(), show, run,
+        quit_.connect("activate", lambda _m: self._quit())
+        for item in (self.status_item, Gtk.SeparatorMenuItem(), show,
                      Gtk.SeparatorMenuItem(), quit_):
             menu.append(item)
         menu.show_all()
         return menu
+
+    def _quit(self):
+        # Warn before quitting mid-operation; terminate the child if confirmed.
+        if self.view.state == "running":
+            if not ask_yes_no(self.window,
+                              "実行中です。中止して終了しますか？", yes="_中止して終了"):
+                return
+            self.view.on_cancel()
+        self.app.quit()
 
     def _present(self):
         self.window.show_all()
@@ -599,7 +627,14 @@ class App(Gtk.Application):
         self.window.present()
 
     def _on_delete(self, *_):
-        self.window.hide()          # keep the resident icon
+        # Closing hides to the resident icon; the operation keeps running in
+        # the background, so only confirm that when it is in progress.
+        if self.view.state == "running":
+            if not ask_yes_no(self.window,
+                              "実行中です。閉じてもバックグラウンドで継続します。よろしいですか？",
+                              yes="_閉じる"):
+                return True          # keep the window open
+        self.window.hide()
         return True
 
 
