@@ -8,7 +8,7 @@
 - root 権限で実行
 - elastio-snap カーネルモジュールのロードを前提
 - 実デバイス (SSD / パーティション) または loop デバイスを使用
-- テスト結果は結果ディレクトリにログ + サマリーで出力する。結果ディレクトリは `ELIO_TEST_RESULT_DIR` で指定でき、未指定ならスクリプト隣の `results/`（インストール版で書込不可な場合は `/var/tmp/elio-backup-test-results`）を使う
+- テスト結果は結果ディレクトリにログ + サマリーで出力する。結果ディレクトリは `ELIO_TEST_RESULT_DIR` で指定できる。未指定の場合、インストール版（スクリプトが `/usr`・`/bin`・`/sbin` 配下）では `/var/log/elio-backup-test`、ソースツリーからの実行ではスクリプト隣の `results/` を使う。いずれも作成できない場合（例: root 以外での開発実行）は `/var/tmp/elio-backup-test-results` にフォールバックする。`/usr/bin` 配下へは書き込まない
 
 ## 2. インターフェース
 

@@ -20,6 +20,9 @@ elastio-snap (0.12.11-3) unstable; urgency=medium
     normalize modes; debian/rules now only handles multiarch paths, template
     generation (.pc / dkms.conf) and a rename. Drop the elio-backup install
     override (the unit test ships as a command via its .install entry).
+  * elio-backup-test: when installed (script under /usr, /bin, /sbin) write
+    results to /var/log/elio-backup-test instead of the previous, incorrect
+    /usr/bin/results; /var/tmp is used only if that is not creatable.
 
  -- AWASHIRO Ikuya <ikunya@gmail.com>  Sun, 13 Dec 2026 10:00:00 +0900
 

@@ -17,9 +17,10 @@
 # Output:
 #   <results>/          — per-test log files
 #   <results>/summary.txt — pass/fail summary
-#   <results> is $ELIO_TEST_RESULT_DIR if set, otherwise ./results next to the
-#   script (source checkout) falling back to /var/tmp/elio-backup-test-results
-#   when that directory is not writable (installed command).
+#   <results> is $ELIO_TEST_RESULT_DIR if set; otherwise /var/log/elio-backup-test
+#   for an installed command (script under /usr, /bin, /sbin) or ./results next to
+#   the script for a source checkout. If that directory cannot be created, it falls
+#   back to /var/tmp/elio-backup-test-results.
 #
 # Each log file contains:
 #   - Test name
@@ -82,10 +83,20 @@ done
 ELIO_BACKUP="${ELIO_BACKUP:-elio-backup}"
 TEST_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-# Results directory: $ELIO_TEST_RESULT_DIR if set, otherwise ./results next to
-# the script. When that is not writable (e.g. installed as
-# /usr/bin/elio-backup-test), fall back to a location under /var/tmp.
-RESULT_DIR="${ELIO_TEST_RESULT_DIR:-$TEST_DIR/results}"
+# Results directory.
+#   1. $ELIO_TEST_RESULT_DIR if set (explicit override).
+#   2. Installed under a system bin path (/usr, /bin, /sbin): use the
+#      FHS log location /var/log/elio-backup-test (this suite runs as root).
+#   3. Otherwise (source checkout / dev): ./results next to the script.
+# If the chosen directory cannot be created (e.g. /var/log not writable by a
+# non-root dev run), fall back to a scratch dir under /var/tmp.
+if [[ -n "${ELIO_TEST_RESULT_DIR:-}" ]]; then
+    RESULT_DIR="$ELIO_TEST_RESULT_DIR"
+elif [[ "$TEST_DIR" == /usr/* || "$TEST_DIR" == /bin/* || "$TEST_DIR" == /sbin/* ]]; then
+    RESULT_DIR="/var/log/elio-backup-test"
+else
+    RESULT_DIR="$TEST_DIR/results"
+fi
 if ! mkdir -p "$RESULT_DIR" 2>/dev/null; then
     RESULT_DIR="${TMPDIR:-/var/tmp}/elio-backup-test-results"
     mkdir -p "$RESULT_DIR"
