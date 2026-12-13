@@ -1,0 +1,9 @@
+app/elioctl                                     usr/bin/
+utils/elastio-update-img                        usr/bin/
+app/bash_completion.d/elioctl                   etc/bash_completion.d/
+doc/elioctl.8                                   usr/share/man/man8/
+doc/elastio-update-img.8                        usr/share/man/man8/
+dist/initramfs/reload                           var/lib/elastio/dla/
+dist/initramfs/initramfs-tools/hooks/elastio-snap             usr/share/initramfs-tools/hooks/
+dist/initramfs/initramfs-tools/scripts/elastio-snap           usr/share/initramfs-tools/scripts/init-premount/
+dist/system-shutdown/elastio.shutdown           lib/systemd/system-shutdown/
