@@ -27,7 +27,7 @@
 | type | 意味 | フィールド |
 |------|------|-----------|
 | `hello` | 起動時、最初に 1 回 | `tool`(str), `protocol`(int=1) |
-| `phase` | フェーズ遷移 | `name`(str): `snapshot`/`copy`/`expand`/`merge`/`recompress`/`finalize`/`restore`/`dup`/`clone`/`export`/`done` |
+| `phase` | フェーズ遷移 | `name`(str): `snapshot`/`copy`/`expand`/`merge`/`recompress`/`finalize`/`restore`/`partition`/`dup`/`clone`/`export`/`done` |
 | `progress` | 進捗 | `pct`(int 0-100 or null), `phase`(str), `bytes`(int), `total`(int)。`pct=null` は不定（脈動表示用） |
 | `confirm` | 確認が必要（`--yes` 時は出ない） | `msg`(str) |
 | `info` | 補足メッセージ | `msg`(str) |
@@ -35,6 +35,11 @@
 | `result` | 終了マーカー（必ず最後に出る） | `rc`(int), `image`(str, 任意) |
 
 `result` は EXIT トラップで常に発行される。`rc==0` が成功。
+
+`restore --create-partitions` は、存在しないターゲットを空きディスクに自動作成
+する際に `phase:partition` と追加の `confirm`（上書き確認とは別、既定 No）を発行
+する。GUI は `--yes` で起動するため自動作成を有効にせず、これらのイベントは
+発生しない。
 
 ## 入力の受け渡し
 

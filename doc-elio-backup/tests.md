@@ -109,6 +109,7 @@ ERROR: DST (32GiB) < SRC (465GiB)
 | 4 | `restore` | イメージを dst にリストア | exit 0 | バックアップイメージ未生成 |
 | 5 | `restore_multi` | 同一イメージを 2 つの dst に同時リストア | exit 0 | バックアップイメージ未生成 |
 | 6 | `restore_missing_image` | 存在しないイメージからのリストア | exit 10 | なし |
+| 6b | `restore_create_partitions` | 空きディスクへ `--create-partitions` で自動作成→リストア | exit 0 | `--blank` 未指定 / 非空き / イメージ未生成 |
 
 ### 3.3 Phase 3: Dup
 
@@ -278,3 +279,34 @@ Date: 2026-10-29 ...
 |------|------|---------|
 | `restore` + 存在しないイメージ | main() の引数チェック `>= 3` が 1 ペア (2 引数) を弾き exit 1 になっていた | `>= 2` に修正 → 正しく do_restore に到達し exit 10 を返す |
 | `dup` + マウント済み dst | §2.6 で「マウント済み」→ exit 3 と記載されていた | §2.6 の exit 3 説明を backup 限定に修正 (dup は §6.4 事前検証で exit 1) |
+
+## 10. ルート不要のユニットテスト
+
+`elio-backup-test` とは別に、`tests/elio-backup-meta-test`（インストール後は
+`/usr/bin/elio-backup-meta-test`）は root も実ブロックデバイスも不要な軽量テストである。`elio-backup` を source し、外部コマンド
+(`lsblk` / `blkid` / `blockdev` / `findmnt` / `sfdisk` など) と `is_block()` を
+スタブに差し替えて、メタサイドカーとパーティション自動作成の判断ロジックを検
+証する。
+
+```
+$ tests/elio-backup-meta-test
+...
+passed=26 failed=0
+```
+
+対象:
+
+| 対象 | 検証内容 |
+|------|---------|
+| `partition_parent_disk` | `sdb3→sdb` / `nvme0n1p2→nvme0n1` / `mmcblk0p1→mmcblk0`、番号なし (`sdz`) は reject、`PKNAME` 優先 |
+| `disk_is_blank` | 空きディスクは受理、パーティションあり / ホルダーあり / マウント済み / 非ブロックは棄却 |
+| `create_one_partition` | MiB 切り上げサイズ、既存テーブル時は `--mklabel` をスキップ、`sfdisk --append` に `,N M` を stdin で渡す |
+| `write_meta` / `read_meta_field` | `.meta.json` の生成と JSON 妥当性、`size_bytes` / `fstype` / `uuid` / `disk` の往復、不在時は空 |
+| `meta_base_from_spec` | 拡張子 `.zst/.xz/.gz` の除去 |
+
+### 10.1 `--create-partitions` の実機テスト
+
+パーティション実作成を含む挙動は `elio-backup-test` の実デバイスモードで
+カバーする。空きディスク (`--blank <disk>`) を渡すと、存在しないターゲットへ
+の自動作成 → リストアを確認するケースが走る（未指定なら SKIP）。判定ロジック
+自体は上記ユニットテストで担保するため、実機ケースは付加的である。

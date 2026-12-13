@@ -15,7 +15,7 @@ elastio-snap/
 ├── lib/                           # ユーザランドライブラリ (libelastio-snap)
 ├── debian/                        # .deb パッケージング (debhelper / dpkg-buildpackage)
 ├── dist/                          # RPM spec と distro 配布スクリプト
-├── tests/                         # テスト (elio-backup-test, elio-test.sh, python)
+├── tests/                         # テスト (elio-backup-test, elio-backup-meta-test, elio-test.sh, python)
 │
 ├── README.md                      # このファイル
 ├── INSTALL.md                     # [elastio-snap] モジュールのビルド/インストール (英語・原典)
@@ -44,7 +44,7 @@ elastio-snap を利用したブロックデバイス用バックアップツー�
 | コマンド | 説明 | 例 |
 |---------|------|-----|
 | (なし) | バックアップ取得 | `elio-backup /dev/sda1 /backups/sda1.img` |
-| `restore` | バックアップからの復元 | `elio-backup restore /backups/sda1.img.zst:/dev/sda1` |
+| `restore` | バックアップからの復元（`--create-partitions` で空きディスクに自動作成可） | `elio-backup restore /backups/sda1.img.zst:/dev/sda1` |
 | `clone` | ディスク全体を複製 (GPT + 全パーティション) | `elio-backup clone --grow /dev/sda /dev/sdb` |
 | `dup` | パーティションを別デバイスにコピー | `elio-backup dup /dev/sda1:/dev/sdb1` |
 | `export` | VM 用ディスクイメージ作成 | `elio-backup export -o disk.qcow2 sda1.img.zst sda2.img.zst` |
@@ -60,6 +60,8 @@ elastio-snap を利用したブロックデバイス用バックアップツー�
 - **パーティションコピー (`dup`)**: 圧縮なしで別 SSD に直接コピー、`--shrink` で縮小も可能
 - **ディスククローン (`clone`)**: パーティションテーブル込みでディスク全体を複製、`--grow` で自動拡張
 - **VM エクスポート (`export`)**: GPT + ブートパーティション付きのディスクイメージを作成
+- **メタサイドカー**: バックアップ時に `<image>.meta.json`（元サイズ等）を記録し、リストアの容量検証に使用
+- **空きディスクへの自動作成 (`restore --create-partitions`)**: 存在しないターゲットを、完全に空きのディスクへメタのサイズで作成してリストア（既存パーティションには触れない）
 
 詳細: [doc-elio-backup/spec.md](doc-elio-backup/spec.md)
 
@@ -82,7 +84,7 @@ Windows の VSS (Volume Shadow Copy Service) に相当する。
 |---------|------|
 | [doc-elio-backup/spec.md](doc-elio-backup/spec.md) | elio-backup 完全仕様書 (backup/restore/dup/export/shrink/remote) |
 | [doc-elio-backup/gui.md](doc-elio-backup/gui.md) | GUI (zenity) の操作フロー仕様 |
-| [doc-elio-backup/tests.md](doc-elio-backup/tests.md) | elio-backup-test 自動テストスイートの仕様 |
+| [doc-elio-backup/tests.md](doc-elio-backup/tests.md) | 自動テスト（root 必須スイート + ルート不要ユニットテスト）の仕様 |
 | [doc-elio-backup/frontend-gtk.md](doc-elio-backup/frontend-gtk.md) | GTK3 フロントエンド（常駐アイコン）と対応 Ubuntu バージョン |
 | [doc-elio-backup/protocol.md](doc-elio-backup/protocol.md) | バックエンド／フロントエンド間 NDJSON イベント契約 |
 
@@ -111,6 +113,9 @@ sudo elio-backup /dev/sda1 /backups/sda1.img
 # 3. リストア
 sudo elio-backup restore /backups/sda1.img.zst:/dev/sda1
 
+# 3b. 空きディスクへリストア（存在しないパーティションをメタのサイズで作成）
+sudo elio-backup restore --create-partitions /backups/sda1.img.zst:/dev/sdc1
+
 # 4. 新 SSD にディスク丸ごとクローン
 sudo elio-backup clone --grow /dev/sda /dev/sdb
 
@@ -122,6 +127,9 @@ sudo elio-backup gui
 
 # テストスイート（要 root・専用ブロックデバイス）
 sudo elio-backup-test
+
+# ルート不要のユニットテスト（メタ・空きディスク判定・パーティション計算）
+elio-backup-meta-test
 ```
 
 ## 開発者向け: バックエンド／フロントエンド分離

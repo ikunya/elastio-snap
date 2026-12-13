@@ -21,7 +21,7 @@
 
 設計方針:
 
-- 引数は最小限（位置引数 + `-h`/`--help`/`help`。`restore`/`dup` に `--shrink`、`export` に `-o`/`--boot`、`dup` に `--bs`/`--no-zero`/`--verify`、`clone` に `--grow`/`--verify`/`--bs`、グローバルに `-p`/`-i`/`-C`）
+- 引数は最小限（位置引数 + `-h`/`--help`/`help`。`restore`/`dup` に `--shrink`、`restore` に `--create-partitions`、`export` に `-o`/`--boot`、`dup` に `--bs`/`--no-zero`/`--verify`、`clone` に `--grow`/`--verify`/`--bs`、グローバルに `-p`/`-i`/`-C`）
 - 状態ファイルは置かない。`/proc/elastio-snap-info` と COW ファイルから状態を導出
 - 圧縮ツールは環境に存在する最善を自動選択（zstd > xz > pigz > gzip）
 - エラー時は非ゼロ exit code + stderr 出力
@@ -31,7 +31,7 @@
 ```
 elio-backup [-p <port>] [-i <identity>] <block_device> <backup_image>
 elio-backup [-p <port>] [-i <identity>] restore <image>:<bdev> [<image>:<bdev> ...]
-elio-backup [-p <port>] [-i <identity>] restore [--shrink <size>] <image>:<bdev> [...]
+elio-backup [-p <port>] [-i <identity>] restore [--shrink <size>] [--create-partitions] <image>:<bdev> [...]
 elio-backup [-p <port>] [-i <identity>] export [--boot mbr|efi|hybrid] -o <output> <image1> [image2 ...]
 elio-backup clone [--grow] [--verify] [--bs <size>] <src_disk> <dst_disk>
 elio-backup dup [--bs <size>] [--no-zero] [--verify] [--shrink <size>] <src>:<dst> [...]
@@ -65,13 +65,33 @@ elio-backup -h | --help | help
 | `block_device` | マウント済みパーティション（`/dev/sda1`）。ディスク全体（`/dev/sda`）は不可 |
 | `backup_image` | イメージのベースパス。圧縮拡張子は自動付与。`[user@]host:/path` で remote 指定 |
 
+バックアップ成功時、イメージ本体（`<image>.<ext>`）に加え、同じ場所に
+`<image>.meta.json`（メタサイドカー）を書き出す。中身は次節の「メタサイドカー」参照。
+メタの書き出し失敗は致命的とせず、イメージ本体は完成する（`WARN` を出す）。
+
 ### 2.3 リストア
 
-| 引数 | 説明 |
+| 引数 / オプション | 説明 |
 |------|------|
 | `<image>:<bdev>` | リストアペア（1 つ以上）。image は完全パス（拡張子込み） |
+| `--shrink <size>` | ファイルシステムを縮小してリストア（ext4/NTFS） |
+| `--create-partitions` | 存在しないターゲットを、**完全に空きの親ディスク**上に `.meta.json` のサイズで自動作成する |
 
 複数指定で一括リストア。確認プロンプトは 1 回のみ。
+
+`--create-partitions` は既存パーティションを一切変更しない。作成は次の条件を
+すべて満たすときだけ行う。
+
+- ターゲット（`/dev/sdb3` 等）がまだ存在しない
+- 親ディスク（`/dev/sdb`）が物理ディスク（TYPE=disk）
+- 親ディスクにパーティションが 1 つもない
+- 親ディスク自体にファイルシステム / RAID 署名がない（`blkid`）
+- 親ディスクのいずれもがマウントされておらず、LVM/RAID/crypt に所属していない
+
+条件を満たさない場合は作成を中止してエラー終了する（データ保護）。確認は既定
+No。GUI は `--yes` で起動するため自動作成を有効にしない（CLI 専用）。
+
+空きの親ディスクへ複数ペアを 1 コマンドで指定すると、順に空き領域へ追記する。
 
 ### 2.4 export
 
@@ -92,6 +112,11 @@ sudo elio-backup -p 2222 -i ~/.ssh/id_ed25519 /dev/sda1 user@192.168.1.100:/back
 
 # 複数パーティション一括リストア
 sudo elio-backup restore /backups/sda1.img.zst:/dev/sda1 /backups/sda2.img.zst:/dev/sda2
+
+# 空きディスクへリストア（存在しないパーティションをメタのサイズで作成）
+#   /dev/sdc が完全に空きであれば sdc1/sdc2 を順に作成して書き込む
+sudo elio-backup restore --create-partitions \
+    /backups/sda1.img.zst:/dev/sdc1 /backups/sda2.img.zst:/dev/sdc2
 
 # QEMU ブート可能なディスク作成（UEFI）
 elio-backup export --boot efi -o /backups/full-disk.qcow2 /backups/sda1.img.zst /backups/sda2.img.zst
@@ -143,6 +168,7 @@ elio-backup export --boot mbr -o /backups/full-disk.vdi /backups/sda1.img.zst /b
  1. elioctl setup-snapshot <bdev> <cow_path> <minor>
  2. dd if=/dev/elastio-snap<minor> | <compress> > <image><ext>
  3. elioctl transition-to-incremental <minor>
+ 4. .meta.json 書き出し（元サイズ等を記録 / 失敗しても続行）
 ```
 
 実行後の状態: incremental。
@@ -157,6 +183,7 @@ elio-backup export --boot mbr -o /backups/full-disk.vdi /backups/sda1.img.zst /b
  5. mv <image><ext>.new <image><ext>
  6. rm <image>.raw <cow_old>
  7. elioctl transition-to-incremental <minor>
+ 8. .meta.json 書き出し（元サイズ等を記録 / 失敗しても続行）
 ```
 
 実行後の状態: incremental（新しい COW で記録継続）。
@@ -178,14 +205,50 @@ elio-backup export --boot mbr -o /backups/full-disk.vdi /backups/sda1.img.zst /b
 ```
  1. 引数チェック + root 確認
  2. 全ペア検証（bdev: 存在・非マウント / image: 存在・拡張子判定）
- 3. サマリ表示 + 確認プロンプト（1 回）
- 4. 各ペア: <decompress> <image> | dd of=<bdev> bs=4M
- 5. sync
+    - bdev 未存在 && --create-partitions → 親ディスク空き確認 → 後段で作成
+    - bdev 未存在 && --create-partitions 無し → exit 3
+ 3. --create-partitions 時に限り、存在しないターゲットを空きディスクへ
+    新規作成（確認 既定 No / sfdisk --append / partprobe）
+ 4. 容量検証（.meta.json の size_bytes > 対象サイズ なら exit 3。--shrink 時はスキップ）
+ 5. サマリ表示 + 確認プロンプト（1 回）
+ 6. 各ペア: <decompress> <image> | dd of=<bdev> bs=4M
+ 7. sync
 ```
 
 - elastio-snap を使用しない（単純な展開 + 書き込み）
 - カーネルモジュール不要
 - ターゲットがマウント済みなら exit 3
+- `.meta.json` が無くても従来どおりリストアできる（容量検証と自動作成のみ不可）
+
+## 4.5 メタサイドカー（`<image>.meta.json`）
+
+バックアップがイメージ本体と同じ場所に書く JSON。リストア側が容量検証と
+`--create-partitions` の作成サイズ決定に使う。zstd の `--content-size` は
+ブロックデバイス入力では使えない（st_size=0）ため、メタファイルを別に書く。
+
+```json
+{
+  "format": 1,
+  "tool": "elio-backup",
+  "kind": "full",
+  "created": "2026-12-13T09:00:00Z",
+  "source": {
+    "dev": "/dev/sdb1",
+    "type": "part",
+    "disk": "/dev/sdb",
+    "fstype": "ext4",
+    "uuid": "…",
+    "size_bytes": 10737418240
+  },
+  "image": { "ext": ".zst" }
+}
+```
+
+- `size_bytes`: バックアップ時点のソースサイズ（`blockdev --getsize64`）
+- `disk`: 親ディスク（パーティションなら PKNAME、無ければ名前から導出）
+- リモート指定時はイメージと同じリモートパスに `.meta.json` を書く（`r_write`）
+- 生成・書き出し失敗は致命的化しない（`WARN`）。リストア側は不在を許容
+
 
 ## 5. export フロー
 
@@ -517,6 +580,7 @@ FIFO バッファ (64KB) が自然なフロー制御になる。
 ```
 /backups/
 ├── sda1.img.zst            ← バックアップイメージ
+├── sda1.img.meta.json      ← メタサイドカー（元サイズ等）
 ├── sda1.img.zst.new        ← 再圧縮中（増分実行時のみ）
 └── sda1.img.elastio-cow    ← COW ファイル
 
@@ -543,12 +607,14 @@ COW ファイルはローカルの `/var/lib/elio-backup/<ファイル名>.elast
 | elastio-snap.ko | COW エンジン | バックアップ時 |
 | elioctl / elastio-update-img | スナップショット制御・増分マージ | バックアップ時 |
 | bash >= 4.0 | スクリプト実行 | 常時 |
-| python3 | /proc JSON パース | バックアップ時 |
+| python3 | /proc JSON パース・メタ生成/読取 | バックアップ・リストア時 |
 | zstd / xz / pigz / gzip | 圧縮・展開 | いずれか 1 つ以上 |
 | ssh | SSH remote 操作 | SSH 使用時 |
 | lftp | FTP/FTPS 操作 | FTP/FTPS 使用時 |
 | qemu-img | export 変換 | export 使用時 |
-| sfdisk | GPT 作成 | export 使用時 |
+| sfdisk | GPT 作成 / 空きディスクへのパーティション追記 | export・`restore --create-partitions` 時 |
+| blkid / lsblk / findmnt | 空きディスク判定・メタ収集 | バックアップ・`--create-partitions` 時 |
+| partprobe / udevadm | 作成後のデバイスノード再読込 | `restore --create-partitions` 時 |
 | mkfs.vfat (dosfstools) | ESP フォーマット | `--boot efi/hybrid` 時 |
 
 root 権限必須（ブロックデバイスアクセス、モジュールロード）。
@@ -614,6 +680,22 @@ root 権限必須（ブロックデバイスアクセス、モジュールロー
 | ターゲットマウント済み | exit 3 |
 | イメージ不存在 | exit 10 |
 | 複数ペア一括 | 確認 1 回、順次実行 |
+| ターゲットが小さすぎる（meta あり） | 実行前に exit 3（--shrink を案内） |
+| 存在しないターゲット・`--create-partitions` 無し | exit 3（自動作成を案内） |
+| 存在しないターゲット + 空きディスク | 確認後 sfdisk で作成 → リストア exit 0 |
+| 存在しないターゲット + 非空きディスク | 作成中止 exit 3（既存保護） |
+| meta 無し + 存在しないターゲット | exit 3（サイズ不明で作成不可） |
+
+### メタサイドカー
+
+| ケース | 期待動作 |
+|--------|---------|
+| フル/増分バックアップ | `<image>.meta.json` を同所的に生成 |
+| meta 内容 | `source.size_bytes` / `disk` / `fstype` / `uuid` が正しい |
+| meta 生成不可 | バックアップ本体は成功、`WARN` を出す |
+
+メタ往復・空きディスク判定・パーティションサイズ計算は、root 不要のユニット
+テスト `tests/elio-backup-meta-test` で検証する（外部コマンドはスタブ化）。
 
 ### SSH
 

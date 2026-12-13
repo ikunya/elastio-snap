@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Unit tests for elio-backup sidecar metadata (.meta.json) and the
+# restore --create-partitions helpers. No root and no real block devices are
+# required: external commands are replaced with stubs and is_block() is
+# overridden to fake device presence.
+#
+#   $ tests/elio-backup-meta-test            # in-repo
+#   $ elio-backup-meta-test                   # installed (usr/bin)
+#
+# Exits 0 when every assertion passes, 1 otherwise.
+
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Locate elio-backup: explicit arg > in-repo > installed alongside this script.
+EB="${1:-}"
+if [[ -z "$EB" ]]; then
+    for c in "$HERE/../elio-backup" "$HERE/elio-backup" /usr/bin/elio-backup /usr/local/bin/elio-backup; do
+        [[ -f "$c" ]] && { EB="$c"; break; }
+    done
+fi
+[[ -n "$EB" && -f "$EB" ]] || { echo "elio-backup が見つかりません (引数でパス指定可)" >&2; exit 1; }
+
+pass=0 fail=0
+ok()  { printf '  ok   %s\n' "$1"; pass=$((pass+1)); }
+bad() { printf '  FAIL %s\n' "$1"; fail=$((fail+1)); }
+eq()  { local w="$1" g="$2" m="$3"; [[ "$w" == "$g" ]] && ok "$m" || bad "$m (want=[$w] got=[$g])"; }
+
+# --- load the library under test (main() is source-guarded) ---
+# shellcheck disable=SC1090
+source "$EB"
+set +e +u
+trap - EXIT    # drop the sourced EXIT trap so cleanup stays in this script's hands
+
+WORK="$(mktemp -d)"
+cleanup() { rm -rf "$WORK"; }
+trap cleanup EXIT
+
+# --- stubs ---------------------------------------------------------------
+reset_stubs() { L_PARTS=0 L_HOLDERS="" L_MNT="" L_PKNAME="" F_MOUNTED=0 L_FSTYPE="" L_UUID="" BLOCKS=""; }
+reset_stubs
+
+is_block() { [[ -n "${BLOCKS:-}" && ",$BLOCKS," == *",$1,"* ]]; }
+
+lsblk() {
+    local field="" nodeps=0 a prev=""
+    for a in "$@"; do
+        [[ "$a" == -* && "$a" == *d* ]] && nodeps=1
+        [[ "$prev" == "-o" ]] && field="$a"
+        prev="$a"
+    done
+    case "$field" in
+        TYPE)       [[ "$L_PARTS" == 1 && "$nodeps" == 0 ]] && printf 'disk\npart\n' || printf 'disk\n' ;;
+        HOLDERS)    [[ -n "$L_HOLDERS" ]] && printf '%s\n' "$L_HOLDERS" ;;
+        MOUNTPOINTS)[[ -n "$L_MNT" ]] && printf '%s\n' "$L_MNT" ;;
+        PKNAME)     [[ -n "$L_PKNAME" ]] && printf '%s\n' "$L_PKNAME" ;;
+    esac
+    return 0
+}
+
+blkid() {
+    case "$*" in
+        *-s\ TYPE*) [[ -n "$L_FSTYPE" ]] && printf '%s\n' "$L_FSTYPE" ;;
+        *-s\ UUID*) [[ -n "$L_UUID" ]] && printf '%s\n' "$L_UUID" ;;
+        *)          : ;;        # PTTYPE etc -> empty
+    esac
+    return 0
+}
+
+blockdev() {
+    case "$*" in
+        *--getsize64*) printf '104857600\n' ;;   # 100 MiB
+    esac
+    return 0
+}
+
+findmnt() { [[ "$F_MOUNTED" == 1 ]] && { printf '/\n'; return 0; }; return 1; }
+
+# =======================================================================
+echo "== partition_parent_disk"
+# =======================================================================
+eq "/dev/sdb"      "$(partition_parent_disk /dev/sdb3)"     "sdb3 -> sdb"
+eq "/dev/sda"      "$(partition_parent_disk /dev/sda1)"     "sda1 -> sda"
+eq "/dev/nvme0n1"  "$(partition_parent_disk /dev/nvme0n1p2)" "nvme0n1p2 -> nvme0n1"
+eq "/dev/mmcblk0"  "$(partition_parent_disk /dev/mmcblk0p1)" "mmcblk0p1 -> mmcblk0"
+if partition_parent_disk /dev/sdz >/dev/null 2>&1; then bad "sdz (no index) rejected"; else ok "sdz (no index) rejected"; fi
+L_PKNAME="sdc"; eq "/dev/sdc" "$(partition_parent_disk /dev/sdc9)" "PKNAME honoured"
+reset_stubs
+
+# =======================================================================
+echo "== disk_is_blank"
+# =======================================================================
+BLOCKS="/dev/sdb"
+if disk_is_blank /dev/sdb; then ok "blank disk accepted"; else bad "blank disk accepted"; fi
+L_PARTS=1
+if disk_is_blank /dev/sdb; then bad "disk with partition rejected"; else ok "disk with partition rejected"; fi
+reset_stubs; BLOCKS="/dev/sdb"
+L_HOLDERS="dm-0"
+if disk_is_blank /dev/sdb; then bad "held disk rejected"; else ok "held disk rejected"; fi
+reset_stubs; BLOCKS="/dev/sdb"
+F_MOUNTED=1
+if disk_is_blank /dev/sdb; then bad "mounted disk rejected"; else ok "mounted disk rejected"; fi
+reset_stubs; BLOCKS=""
+if disk_is_blank /dev/sdb; then bad "non-block rejected"; else ok "non-block rejected"; fi   # no fake block device
+
+# =======================================================================
+echo "== create_one_partition (command construction)"
+# =======================================================================
+SFD_LOG="$WORK/sfdisk.log"; : > "$SFD_LOG"
+sfdisk() {
+    printf 'sfdisk %s\n' "$*" >> "$SFD_LOG"
+    [[ ! -t 0 ]] && { local s; s="$(cat)"; [[ -n "$s" ]] && printf 'stdin:[%s]\n' "$s" >> "$SFD_LOG"; }
+    return 0
+}
+partprobe() { return 0; }
+udevadm()  { return 0; }
+L_FSTYPE=""          # blank disk: no disk-level fs signature
+BLOCKS="/dev/sdb"
+create_one_partition /dev/sdb 104857601 </dev/null   # 100MiB+1 -> 101M (round up)
+if grep -q -- '--mklabel gpt' "$SFD_LOG"; then ok "mklabel gpt issued"; else bad "mklabel gpt issued"; fi
+if grep -q -- 'stdin:\[,101M\]' "$SFD_LOG"; then ok "append sized 101M"; else bad "append sized 101M (log: $(tr '\n' ';' <"$SFD_LOG"))"; fi
+: > "$SFD_LOG"
+blkid() { case "$*" in *-s\ PTTYPE*) printf 'gpt\n';; esac; return 0; }   # table already present
+create_one_partition /dev/sdb 10485760 </dev/null     # exactly 10MiB
+if grep -q -- '--mklabel' "$SFD_LOG"; then bad "mklabel skipped when table exists"; else ok "mklabel skipped when table exists"; fi
+if grep -q -- 'stdin:\[,10M\]' "$SFD_LOG"; then ok "append sized 10M"; else bad "append sized 10M (log: $(tr '\n' ';' <"$SFD_LOG"))"; fi
+reset_stubs
+
+# =======================================================================
+echo "== write_meta / read_meta_field round-trip"
+# =======================================================================
+BACKEND="local"; EXT=".zst"; BLOCKS="/dev/sdb1"
+blkid() { case "$*" in *-s\ TYPE*) printf 'ext4\n';; *-s\ UUID*) printf 'UUID-XYZ\n';; esac; return 0; }
+write_meta /dev/sdb1 "$WORK/img" full >/dev/null 2>&1
+[[ -f "$WORK/img.meta.json" ]] && ok "meta file written" || bad "meta file written"
+eq "104857600"  "$(read_meta_field "$WORK/img.zst" size_bytes)" "size_bytes round-trip"
+eq "ext4"        "$(read_meta_field "$WORK/img" fstype)"         "fstype round-trip"
+eq "UUID-XYZ"    "$(read_meta_field "$WORK/img" uuid)"           "uuid round-trip"
+eq "/dev/sdb"    "$(read_meta_field "$WORK/img" disk)"           "parent disk recorded"
+if python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$WORK/img.meta.json" 2>/dev/null; then
+    ok "meta is valid JSON"
+else
+    bad "meta is valid JSON"
+fi
+eq "" "$(read_meta_field "$WORK/nope.zst" size_bytes)" "missing meta -> empty"
+
+# =======================================================================
+echo "== meta_base_from_spec"
+# =======================================================================
+eq "/x/a" "$(meta_base_from_spec /x/a.zst)" "strip .zst"
+eq "/x/a" "$(meta_base_from_spec /x/a.xz)"  "strip .xz"
+eq "/x/a" "$(meta_base_from_spec /x/a.gz)"  "strip .gz"
+eq "/x/a" "$(meta_base_from_spec /x/a)"     "no extension unchanged"
+
+# =======================================================================
+echo
+printf 'passed=%d failed=%d\n' "$pass" "$fail"
+[[ "$fail" -eq 0 ]] || exit 1

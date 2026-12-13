@@ -36,6 +36,7 @@ DEVICE_SRC=""
 DEVICE_DST=""
 DEVICE_DST_SMALL=""
 DEVICE_BIG=""
+DEVICE_BLANK=""
 COW_DIR=""
 
 # Parse arguments
@@ -46,6 +47,7 @@ while [[ $# -gt 0 ]]; do
         --dst) DEVICE_DST="$2"; shift 2 ;;
         --dst-small) DEVICE_DST_SMALL="$2"; shift 2 ;;
         --big) DEVICE_BIG="$2"; shift 2 ;;
+        --blank) DEVICE_BLANK="$2"; shift 2 ;;
         --cow-dir) COW_DIR="$2"; shift 2 ;;
         --skip-passed) SKIP_PASSED=true; shift ;;
         -h|--help)
@@ -56,6 +58,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --dst <dev>        Destination: disk or partition"
             echo "  --dst-small <dev>  Small destination (for size mismatch test)"
             echo "  --big <dev>        Disk/partition for multi-partition tests"
+            echo "  --blank <disk>     BLANK whole disk (no partitions) for restore --create-partitions"
             echo "  --cow-dir <dir>    COW file directory (default: /var/tmp)"
             echo "  --skip-passed      Skip non-required tests that passed last run"
             echo ""
@@ -873,6 +876,43 @@ test_restore_missing_image() {
         bash -c "echo y | bash '$ELIO_BACKUP' $ELIO_EXTRA_ARGS restore '/nonexistent/img.zst:$LOOP_DST'"
 }
 
+test_restore_create_partitions() {
+    local name="restore_create_partitions"
+    local img="$BACKUP_DIR/test.img.zst"
+
+    if [[ -z "$DEVICE_BLANK" ]]; then
+        run_test_skip "$name" "--blank <disk> not provided"
+        return
+    fi
+    if [[ ! -f "$img" ]]; then
+        run_test_skip "$name" "no backup image found (run backup_full first)"
+        return
+    fi
+
+    local dtype
+    dtype=$(lsblk -n -o TYPE "$DEVICE_BLANK" 2>/dev/null)
+    if [[ "$dtype" != "disk" ]]; then
+        run_test_skip "$name" "--blank must be a whole disk (TYPE=$dtype)"
+        return
+    fi
+    # Safety: refuse unless the disk is provably blank (mirrors elio-backup).
+    if lsblk -n -o TYPE "$DEVICE_BLANK" 2>/dev/null | grep -q '^part$'; then
+        run_test_skip "$name" "$DEVICE_BLANK has partitions; refusing"; return
+    fi
+    if [[ -n "$(blkid -o value -s TYPE "$DEVICE_BLANK" 2>/dev/null)" ]]; then
+        run_test_skip "$name" "$DEVICE_BLANK has a filesystem; refusing"; return
+    fi
+    if is_mounted "$DEVICE_BLANK"; then
+        run_test_skip "$name" "$DEVICE_BLANK is mounted; refusing"; return
+    fi
+
+    local tgt
+    tgt="$(partition_path "$DEVICE_BLANK" 1)"
+    # Two confirmations: partition creation (default No) + overwrite (default No).
+    run_test "$name" "restore --create-partitions $img onto new $tgt" \
+        bash -c "printf 'y\ny\n' | bash '$ELIO_BACKUP' $ELIO_EXTRA_ARGS restore --create-partitions '$img:$tgt'"
+}
+
 test_dup_offline() {
     local name="dup_offline"
 
@@ -1285,6 +1325,7 @@ main() {
     test_restore
     maybe_skip "restore_multi" || test_restore_multi
     maybe_skip "restore_missing_image" || test_restore_missing_image
+    maybe_skip "restore_create_partitions" || test_restore_create_partitions
 
     # Phase 3: Dup (clean up elastio-snap state from backup phase)
     for minor in $(python3 -c "

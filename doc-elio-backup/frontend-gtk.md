@@ -28,6 +28,10 @@ root で起動した場合は警告を出す。
 破壊的な操作（リストア / dup / clone）は実行前に確認ダイアログを出す。
 複数ペアの一括指定は現状 CLI のみ（GUI は 1 ペア）。
 
+リストアで「存在しないターゲットを空きディスクに自動作成」する
+`restore --create-partitions` は **CLI 専用**である。GUI はコアを `--yes` で
+起動するため自動作成を有効にしない。空きディスクへの復元は CLI を使うこと。
+
 ## 常駐アイコン（StatusNotifierItem）
 
 `AyatanaAppIndicator3`（無ければ `AppIndicator3`）で常駐表示。アイコン名は
