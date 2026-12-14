@@ -411,6 +411,12 @@ sum_dst=$(dd if=<dst> bs=4M count=<N> | cksum)
 
 `restore` と `dup` に共通のオプション。小さいディスクにリストア/コピーする際にファイルシステムを事前に縮小する。
 
+注: `restore --shrink` は圧縮イメージを一時的に**未圧縮の生ファイルへ展開**してから縮小する。展開は
+`dd conv=sparse` による**疎ファイル**として行うため、ゼロ領域（未使用ブロック）は実ディスクを消費せず、
+`-C` の一時ディレクトリには**イメージの非ゼロ分ぶんの空き**で足りる。それでも不足した場合は、展開
+コンプレッサの "No space left" を待たず、`-C` を空きのあるファイルシステムへ向ける案内を出す。
+`dup --shrink` はデバイス間コピー後のパーティションをその場で縮小するため、この一時領域を必要としない。
+
 ```
 elio-backup restore --shrink 500G /backups/sda1.img.zst:/dev/sdb1
 elio-backup dup --shrink 500G /dev/sda1:/dev/sdb1

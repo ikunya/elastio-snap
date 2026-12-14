@@ -23,6 +23,10 @@ elastio-snap (0.12.11-3) unstable; urgency=medium
   * elio-backup-test: when installed (script under /usr, /bin, /sbin) write
     results to /var/log/elio-backup-test instead of the previous, incorrect
     /usr/bin/results; /var/tmp is used only if that is not creatable.
+  * restore --shrink: expand the image to a *sparse* raw file (dd conv=sparse)
+    so zero regions cost no space, letting a mostly-empty source fit even when
+    the compressed image shares the work filesystem; on residual ENOSPC, fail
+    with a clear -C hint instead of a raw "No space left" from zstd.
 
  -- AWASHIRO Ikuya <ikunya@gmail.com>  Sun, 13 Dec 2026 10:00:00 +0900
 

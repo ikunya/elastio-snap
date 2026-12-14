@@ -860,7 +860,19 @@ do_restore() {
             local tmp_dir_r tmp_img_r
             tmp_dir_r="$(make_work_dir)"
             tmp_img_r="$tmp_dir_r/image.raw"
-            r_cat | eval "$DECOMPRESS_CMD" > "$tmp_img_r" || die "イメージ展開に失敗しました: ${images[$i]}" 9
+            # --shrink expands to a raw file on the work filesystem before
+            # shrinking. Write it SPARSE (dd conv=sparse) so zero regions cost
+            # no real blocks: a mostly-empty source needs little space. If it
+            # still fails, report a space hint instead of the raw decompressor
+            # error (the peak is bounded by the image's non-zero data).
+            if ! { r_cat | eval "$DECOMPRESS_CMD" | dd of="$tmp_img_r" conv=sparse bs=4M status=none; }; then
+                local avail_r
+                avail_r="$(df --output=avail -B1 "$tmp_dir_r" 2>/dev/null | tail -1 | tr -d ' ')"
+                if [[ "$avail_r" =~ ^[0-9]+$ ]] && (( avail_r < 104857600 )); then
+                    die "展開用の一時領域が不足しています（$tmp_dir_r の空きが $(( avail_r / 1048576 ))MiB 未満）。-C で空きのあるファイルシステムを指定してください（--shrink ではイメージの非ゼロ分だけの空きが必要です）" 9
+                fi
+                die "イメージ展開に失敗しました: ${images[$i]}" 9
+            fi
             shrink_and_write "$tmp_img_r" "${bdevs[$i]}" "$shrink_size"
             rm -rf "$tmp_dir_r"
         else
