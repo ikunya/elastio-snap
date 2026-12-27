@@ -3,15 +3,15 @@
 ## 1. 概要
 
 `elio-backup gui` で起動すると zenity ダイアログによる GUI が表示される。
-引数収集は GUI 上で行い、実行は CLI と同じ内部関数（`do_backup` / `do_restore` / `do_clone` / `do_dup` / `do_export`）をサブシェルで呼び出す。サブシェル内で確認プロンプト (`read`) に自動で `y` を渡すため、GUI 側で zenity 確認を済ませた後に実行する。
+引数収集は GUI 上で行い、実行は backend CLI を `gui_run_core` 経由で起動する。`gui_run_core` は backend を `--events-fd=3 --yes` 付きの subprocess として実行し、NDJSON イベント（`progress`/`phase`/`info`/`result`）を zenity のプログレスダイアログに反映する。確認は GUI 側の zenity で済ませ、backend には `--yes` を渡す。
 CLI の動作は変更されない。
 
 ### 1.1 設計方針
 
 - zenity は対話的な引数収集と進捗表示のみの役割を持つ
-- 実際の処理はサブシェル `( do_xxx ... )` 内で実行し、`die`/`exit` が GUI を終了させない
+- 実際の処理は backend CLI の subprocess (`gui_run_core`) で実行し、`die`/`exit` が GUI を終了させない
 - SSH 認証は `SSH_ASKPASS` 機構で zenity ダイアログに転送する
-- 進捗は不定長プログレスバー（`--pulsate`）を使用（パーセント計算は行わない）
+- 進捗は backend の NDJSON `progress` イベントの数値 `pct` を zenity `--progress --percentage` に転送して表示する（`pct` が null のイベントは無視）
 - 最後に選択したディレクトリをセッション中に記憶し、次のファイル選択ダイアログの初期表示に使用する（プログラム終了時に消滅）
 - 操作開始前に内容と手順を説明するダイアログを表示する
 - 操作完了後の共通メッセージ（例: export の grub-install 手順）は `post_msg` 関数で出力し、CLI では stdout、GUI では zenity ダイアログに表示する
@@ -22,7 +22,7 @@ CLI の動作は変更されない。
 elio-backup gui
 ```
 
-引数は `gui` のみ。それ以降の引数は受け付けない（指定するとエラー）。
+引数は `gui [--frontend=zenity|gtk]`。`--frontend` でフロントエンドを選べる（既定 `zenity`。`gtk` は `gui/elio-backup-gui.py` を python3 で起動し、昇格は pkexec に任せる）。
 
 ## 3. 画面フロー
 
@@ -52,7 +52,7 @@ elio-backup gui
     - remote → host 入力 + パス入力（zenity --entry）
  3. SSH 接続確認（remote の場合）
     - 鍵認証なし + パスワード認証 → SSH_ASKPASS で zenity ダイアログ表示
- 4. 実行（サブシェル内で do_backup、zenity --progress --pulsate 表示中）
+ 4. 実行（`gui_run_core` で backend CLI を NDJSON イベント経由で実行）
  5. 結果通知（zenity --info: "完了 (exit 0)" / zenity --error: "失敗 (exit N)"）
 ```
 
@@ -68,7 +68,7 @@ elio-backup gui
  3. リストア内容サマリ表示（zenity --info）
  4. 確認（zenity --question）: 「全データが上書きされます」
  5. 縮小オプション（zenity --question → はいの場合 zenity --entry でサイズ入力）
- 6. 各ペアを順次実行（サブシェル内で do_restore、zenity --progress --pulsate）
+ 6. 実行（`gui_run_core` に全ペアを渡して一括実行）
  7. 結果通知（zenity --info / --error）
 ```
 
@@ -88,7 +88,7 @@ elio-backup gui
  7. クローン内容サマリ（zenity --info）
     - 転送先に既存パーティションがあれば WARNING 表示
  8. 確認（zenity --question）: 「転送先ディスクの全データが上書きされます」
- 9. 実行（サブシェル内で do_clone、zenity --progress --pulsate）
+ 9. 実行（`gui_run_core` で backend CLI を NDJSON イベント経由で実行）
 10. 結果通知（zenity --info / --error）
 ```
 
@@ -109,7 +109,7 @@ elio-backup gui
  5. オプションチェックリスト（zenity --checklist）:
     - --verify / --no-zero / --shrink
     - --shrink ON の場合: サイズ入力ダイアログ
- 6. 実行（サブシェル内で do_dup、zenity --progress --pulsate）
+ 6. 実行（`gui_run_core` で backend CLI を NDJSON イベント経由で実行）
  7. 結果通知（zenity --info / --error）
 ```
 
@@ -121,7 +121,7 @@ elio-backup gui
  3. 出力形式選択（zenity --list: qcow2 / vdi / vmdk / raw）
  4. 出力ファイル保存先選択（zenity --file-selection --save、拡張子は自動設定）
  5. --boot モード選択（zenity --list: なし / mbr / efi / hybrid）
- 6. 実行（サブシェル内で do_export、zenity --progress --pulsate）
+ 6. 実行（`gui_run_core` で backend CLI を NDJSON イベント経由で実行）
  7. 結果通知
     - 成功 + --boot 指定時: grub-install 手順をダイアログに表示
     - 成功 + --boot なし: 完了メッセージのみ
@@ -170,31 +170,30 @@ Connection Multiplexing と組み合わせることで、パスワード/パス�
 
 ### 5.1 方式
 
-`dd status=progress` の出力はパーセント形式ではないため、
-**不定長プログレスバー**（`zenity --progress --pulsate`）を使用する。
+backend は NDJSON イベントを `--events-fd=3` で出力し、`gui_run_core` がそれを読み取る。
+`progress` イベントの数値 `pct` を zenity `--progress --percentage` に転送し、`phase`/`info`
+イベントは `#テキスト` として表示する。`result` イベントの `rc` を `ELIO_CORE_RC` に保存する
+（ stderr は `ELIO_CORE_LOG` に保存）。backend 終了時は zenity を `kill` で必ず閉じる
+（ `--auto-close` に依存しないため、`pct:100` を出さずに終了してもハングしない）。
 
 ```bash
-# 開始
-zenity --progress --pulsate --title="$TITLE" --text="$TEXT" < /dev/null &
-PROGRESS_PID=$!
-
-# 処理実行
-do_backup "$bdev" "$image"
-RC=$?
-
-# 終了
-kill $PROGRESS_PID 2>/dev/null
-wait $PROGRESS_PID 2>/dev/null
+# gui_run_core の骨子
+zenity --progress --percentage=0 --auto-close --no-cancel < "$zfifo" &
+# backend: $ELIO_SELF <args...> --yes --events-fd=3   (3>&1 でイベントをパイプへ)
+#   progress(pct) → zenity に数値を送信 / phase|info → #テキスト
+#   result(rc)    → ELIO_CORE_RC に保存
+kill $zpid 2>/dev/null || true; wait $zpid 2>/dev/null || true
 ```
 
 ### 5.2 表示テキスト
 
-| 操作 | title | text |
-|------|-------|------|
-| フルバックアップ | バックアップ中 | フルバックアップを実行しています... |
-| 増分バックアップ | バックアップ中 | 増分バックアップを実行しています... |
-| リストア | リストア中 | [n/total] <image> → <bdev> を実行中... |
-| export | ディスク作成中 | パーティション統合を実行しています... |
+| 操作 | title（gui_run_core に渡す） |
+|------|------------------------------|
+| バックアップ | `バックアップ中: <bdev>` |
+| リストア | `リストア中: <N> 件`（全ペアを一括） |
+| ディスククローン | `ディスククローン中: <src> → <dst>` |
+| パーティションコピー | `パーティションコピー中: <N> ペア` |
+| ディスクエクスポート | `ディスクエクスポート中` |
 
 ## 6. ブロックデバイス一覧の取得
 
@@ -243,8 +242,7 @@ gui_list_disks()                # lsblk からディスク一覧生成
 gui_select_image()              # イメージファイル選択（複数可）
 gui_entry()                     # テキスト入力（remote パス等）
 gui_question()                  # Yes/No 確認
-gui_progress_start()            # --pulsate バックグラウンド起動
-gui_progress_stop()             # kill + wait
+gui_run_core()                  # backend CLI を NDJSON イベント経由で実行（進捗ダイアログ）
 gui_info()                      # 情報表示
 gui_error()                     # エラー表示
 gui_do_backup()                 # バックアップフロー
@@ -255,12 +253,17 @@ gui_do_todisk()                 # ディスクエクスポートフロー
 do_gui()                        # メイン: init → action select → dispatch
 ```
 
-`main()` への追加:
+`main()` のディスパッチ（`--frontend` で切り替え）:
 
 ```bash
 elif [[ "$1" == "gui" ]]; then
-    [[ $# -eq 1 ]] || die "gui は引数を取りません" 1
-    do_gui
+    shift
+    frontend="${ELIO_FRONTEND:-zenity}"
+    # --frontend zenity|gtk を解析
+    case "$frontend" in
+        zenity) do_gui ;;     # zenity フロントエンド
+        gtk)    gui_gtk ;;    # GTK フロントエンド (gui/elio-backup-gui.py)
+    esac
 fi
 ```
 
