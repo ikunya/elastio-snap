@@ -612,7 +612,7 @@ COW ファイルはローカルの `/var/lib/elio-backup/<ファイル名>.elast
 |------|------|------|
 | elastio-snap.ko | COW エンジン | バックアップ時 |
 | elioctl / elastio-update-img | スナップショット制御・増分マージ | バックアップ時 |
-| bash >= 4.0 | スクリプト実行 | 常時 |
+| bash >= 4.4 | スクリプト実行（`set -u` 下の空配列展開に 4.4 以降が必要） | 常時 |
 | python3 | /proc JSON パース・メタ生成/読取 | バックアップ・リストア時 |
 | zstd / xz / pigz / gzip | 圧縮・展開 | いずれか 1 つ以上 |
 | ssh | SSH remote 操作 | SSH 使用時 |

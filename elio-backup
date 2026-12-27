@@ -314,10 +314,14 @@ read_meta_field() {
     # <image_spec> may carry a backend prefix and/or a known image extension.
     # Prints the value, or nothing if the meta file is absent/unreadable.
     local spec="$1" field="$2" mp base
+    # parse_path はグローバルのバックエンド状態を書き換えるため、
+    # 呼び出し元の状態を退避してメタ読み取り後に復元する。
+    local save_backend="$BACKEND" save_rpath="$RPATH" save_remote="$REMOTE" \
+          save_ssh_ctl="$SSH_CTL" save_ftp_url="$FTP_URL" \
+          save_ftp_user="$FTP_USER" save_ftp_pass="$FTP_PASS"
     parse_path "$spec"
     base="$(meta_base_from_spec "$RPATH")"
     mp="${base}.meta.json"
-    local save_rp="$RPATH"
     RPATH="$mp"
     local val=""
     if r_exists 2>/dev/null; then
@@ -332,7 +336,9 @@ s = d.get("source", {})
 print(s.get(f, "") if f in s else d.get(f, ""))
 ' "$field" 2>/dev/null)"
     fi
-    RPATH="$save_rp"
+    BACKEND="$save_backend"; RPATH="$save_rpath"; REMOTE="$save_remote"
+    SSH_CTL="$save_ssh_ctl"; FTP_URL="$save_ftp_url"
+    FTP_USER="$save_ftp_user"; FTP_PASS="$save_ftp_pass"
     printf '%s' "$val"
 }
 
@@ -967,12 +973,15 @@ elio-backup - elastio-snap によるブロックデバイス バックアップ/
            新 SSD へのシステム移行、ディスクサイズ変更時の複製に
     dup:   パーティション単位の直接コピー (パーティションテーブルはコピーしない)
            特定のパーティションだけ別ディスクに置きたい場合
-  gui              zenity ダイアログによる GUI 起動（X11/Wayland 環境が必要）
-                   出力形式は拡張子で判定: .qcow2 / .vdi / .vmdk / .raw
-                   オプション:
-                     --boot mbr    BIOS Boot Partition (1MiB) を追加 (BIOS/legacy ブート用)
-                     --boot efi    EFI System Partition (512MB, FAT32) を追加 (UEFI ブート用)
-                     --boot hybrid 両方追加 (BIOS + UEFI)
+  gui              GUI 起動（X11/Wayland 環境が必要）
+                    使い方: elio-backup gui [--frontend=zenity|gtk]
+                    --frontend zenity  zenity ダイアログ（既定）
+                    --frontend gtk     GTK フロントエンド (gui/elio-backup-gui.py)
+                    出力形式は拡張子で判定: .qcow2 / .vdi / .vmdk / .raw
+                    オプション:
+                      --boot mbr    BIOS Boot Partition (1MiB) を追加 (BIOS/legacy ブート用)
+                      --boot efi    EFI System Partition (512MB, FAT32) を追加 (UEFI ブート用)
+                      --boot hybrid 両方追加 (BIOS + UEFI)
 
 オプション:
   -h, --help      このヘルプを表示して終了
@@ -1069,7 +1078,7 @@ elio-backup - elastio-snap によるブロックデバイス バックアップ/
   6  増分バックアップ失敗
   7  elastio-snap 状態異常
   8  空き minor 不存在
-  9  リストア失敗
+  9  リストア失敗 / export の GPT 作成失敗 / dup・clone の検証不一致
   10 リストア元イメージ不存在 / 拡張子不明
   11 SSH 接続失敗
 
@@ -1413,6 +1422,18 @@ do_dup() {
     confirm "WARNING: 転送先の全データが上書きされます。" \
         || { log "キャンセルしました"; exit 1; }
 
+    # Acquire locks for all source/destination devices upfront and hold them
+    # for the whole operation. flock -n fails fast (no deadlock) if any device
+    # is busy, and holding all locks avoids a stale-lock gap between pairs.
+    mkdir -p "$LOCK_DIR"
+    local lock_dev lock_fd
+    while IFS= read -r lock_dev; do
+        [[ -n "$lock_dev" ]] || continue
+        exec {lock_fd}>"$LOCK_DIR/$(basename "$lock_dev").lock" \
+            || die "ロックファイルを作成できません: $lock_dev" 1
+        flock -n "$lock_fd" || die "$lock_dev で他の操作が実行中です" 1
+    done < <(printf '%s\n' "${srcs[@]}" "${dsts[@]}" | sort -u)
+
     # Execute each pair
     for i in "${!srcs[@]}"; do
         local src="${srcs[$i]}" dst="${dsts[$i]}"
@@ -1422,15 +1443,6 @@ do_dup() {
         dst_size=$(blockdev --getsize64 "$dst")
 
         log "[$((i+1))/${#srcs[@]}] コピー: $src → $dst"
-
-        # Lock both devices
-        mkdir -p "$LOCK_DIR"
-        local lock_src="$LOCK_DIR/$(basename "$src").lock"
-        local lock_dst="$LOCK_DIR/$(basename "$dst").lock"
-        exec 201>"$lock_src"
-        exec 202>"$lock_dst"
-        flock -n 201 || die "$src で他の操作が実行中です" 1
-        flock -n 202 || die "$dst で他の操作が実行中です" 1
 
         if [[ -n "$shrink_size" ]]; then
             # Shrink mode: copy to temp file, shrink, write to dst
@@ -1445,7 +1457,7 @@ do_dup() {
                 cow_path="$TMP_DIR/cow-$minor"
                 elioctl setup-snapshot "$src" "$cow_path" "$minor" || die "setup-snapshot 失敗" 5
                 dd if="/dev/elastio-snap$minor" of="$tmp_img" bs="$bs" status=progress \
-                    || die "dd (live → temp) に失敗しました" 5
+                    || { elioctl destroy "$minor" 2>/dev/null; rm -rf "$TMP_DIR" 2>/dev/null; die "dd (live → temp) に失敗しました" 5; }
                 elioctl destroy "$minor" || die "elioctl destroy 失敗" 7
             else
                 log "  offline: src → temp..."
