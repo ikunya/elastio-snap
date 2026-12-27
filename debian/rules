@@ -15,6 +15,15 @@ override_dh_auto_build:
 	rm -f src/kernel-config.h
 	rm -rf src/configure-tests/feature-tests/build/
 
+# The kernel module (src/) is built by dkms at install time, not at package
+# build time, so dh_auto_clean must not run its clean target (which requires
+# /lib/modules/$(uname -r)/build and thus kernel headers). Clean only the
+# userspace artifacts that override_dh_auto_build built (lib, app, utils).
+override_dh_auto_clean:
+	$(MAKE) -C lib clean
+	$(MAKE) -C app clean
+	$(MAKE) -C utils clean
+
 # Plain file copies are declared in debian/*.install (debhelper installs them
 # and dh_fixperms normalizes permissions). Only operations that cannot be
 # expressed declaratively are done here: multiarch destination paths, template
