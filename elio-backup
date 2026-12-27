@@ -1914,23 +1914,6 @@ gui_error() {
     zenity --error --title="$title" --text="$text" --width=600 --height=300 2>/dev/null
 }
 
-gui_progress_start() {
-    local title="${1:-elio-backup}"
-    local text="${2:-実行中...}"
-    zenity --progress --pulsate --title="$title" --text="$text" < /dev/null &
-    PROGRESS_PID=$!
-}
-
-gui_progress_stop() {
-    if [[ -n "${PROGRESS_PID:-}" ]]; then
-        set +e
-        kill "$PROGRESS_PID" 2>/dev/null
-        wait "$PROGRESS_PID" 2>/dev/null
-        set -e
-        PROGRESS_PID=""
-    fi
-}
-
 # Run the backend CLI as a subprocess and render its NDJSON event stream in a
 # zenity progress dialog. This is the zenity *frontend*: it talks to the core
 # only through the event protocol (fd 3 -> stdout here), so it can be replaced
@@ -1949,6 +1932,12 @@ gui_run_core() {
     local zpid=$!
     exec 9>"$zfifo"
     rm -f "$zfifo"
+
+    # グローバルオプション (-p/-i/-C) はここで全フロー共通に付与する
+    local -a full_args=("$@")
+    [[ -n "$SSH_PORT" ]]     && full_args+=(-p "$SSH_PORT")
+    [[ -n "$SSH_IDENTITY" ]] && full_args+=(-i "$SSH_IDENTITY")
+    [[ -n "$COW_DIR" ]]      && full_args+=(-C "$COW_DIR")
 
     local line field
     while IFS= read -r line; do
@@ -1971,10 +1960,12 @@ gui_run_core() {
                 [[ -n "$field" ]] && ELIO_CORE_RC="$field"
                 ;;
         esac
-    done < <( FTP_PASS="${FTP_PASS:-}" "$ELIO_SELF" "$@" --events-fd=3 3>&1 >/dev/null 2>"$logf" )
+    done < <( FTP_PASS="${FTP_PASS:-}" "$ELIO_SELF" "${full_args[@]}" --events-fd=3 3>&1 >/dev/null 2>"$logf" )
 
     exec 9>&-
-    wait "$zpid" 2>/dev/null || true
+    # backend が pct:100 を出さずに終了した場合でも zenity を必ず閉じる
+    # （--auto-close に依存せず kill で強制終了させる。kill 自体の失敗は無視）
+    kill "$zpid" 2>/dev/null || true; wait "$zpid" 2>/dev/null || true
     ELIO_CORE_LOG="$logf"
 }
 
@@ -2034,7 +2025,6 @@ do_gui() {
             gui_do_todisk ;;
     esac
 
-    gui_progress_stop
     rm -rf "$TMP_DIR"
 }
 
@@ -2120,9 +2110,6 @@ gui_do_backup() {
     # drives the core only through the NDJSON event protocol).
     ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"; export ELIO_POST_MSG_FILE
     local core_args=("$bdev" "$image_path" --yes)
-    [[ -n "$SSH_PORT" ]]     && core_args+=(-p "$SSH_PORT")
-    [[ -n "$SSH_IDENTITY" ]] && core_args+=(-i "$SSH_IDENTITY")
-    [[ -n "$COW_DIR" ]]      && core_args+=(-C "$COW_DIR")
     gui_run_core "バックアップ中: $bdev" "${core_args[@]}"
     local rc="${ELIO_CORE_RC:-1}"
 
@@ -2211,20 +2198,25 @@ WARNING: 対象デバイスの全データが上書きされます。"
         [[ -n "$shrink_size" ]] || { gui_error "縮小サイズが入力されませんでした"; return 1; }
     fi
 
-    # Execute (subshell so that die/exit doesn't kill the GUI)
-    ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"
-    local rc=0
-    local rargs=()
-    [[ -n "$shrink_size" ]] && rargs+=(--shrink "$shrink_size")
+    # Execute via the backend CLI (NDJSON event protocol). --yes because the
+    # confirmation above was already done in zenity.
+    ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"; export ELIO_POST_MSG_FILE
+    local core_args=(--yes)
+    [[ -n "$shrink_size" ]] && core_args+=(--shrink "$shrink_size")
+    local i
     for i in "${!images[@]}"; do
-        gui_progress_start "リストア中" "[$((i+1))/${#images[@]}] ${images[$i]} → ${bdevs[$i]}"
-        ( echo y | do_restore "${rargs[@]}" "${images[$i]}:${bdevs[$i]}" ) || rc=$?
-        gui_progress_stop
-        [[ $rc -ne 0 ]] && { gui_error "elio-backup エラー" "リストアに失敗しました (exit $rc):\n${images[$i]} → ${bdevs[$i]}"; return 1; }
+        core_args+=("${images[$i]}:${bdevs[$i]}")
     done
+    gui_run_core "リストア中: ${#images[@]} 件" "${core_args[@]}"
+    local rc="${ELIO_CORE_RC:-1}"
 
-    gui_info "elio-backup" "全 ${#images[@]} 件のリストアが完了しました"
-    gui_show_post_msg
+    if [[ $rc -eq 0 ]]; then
+        gui_info "elio-backup" "全 ${#images[@]} 件のリストアが完了しました"
+        gui_show_post_msg
+    else
+        gui_error "elio-backup エラー" "リストアに失敗しました (exit $rc)"
+        return 1
+    fi
     ELIO_POST_MSG_FILE=""
 }
 
@@ -2308,16 +2300,18 @@ WARNING: 転送先ディスクの全データが上書きされます。"
     gui_info "クローン内容" "$clone_info"
     gui_question "elio-backup" "転送先ディスクの全データが上書きされます。\n続行しますか？" || return 1
 
-    gui_progress_start "ディスククローン中..."
-    local rc=0
-    ( echo y | do_clone "${args[@]}" "$src" "$dst" ) || rc=$?
-    gui_progress_stop
+    ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"; export ELIO_POST_MSG_FILE
+    local core_args=(--yes "${args[@]}" "$src" "$dst")
+    gui_run_core "ディスククローン中: $src → $dst" "${core_args[@]}"
+    local rc="${ELIO_CORE_RC:-1}"
 
-    if (( rc != 0 )); then
+    if [[ $rc -eq 0 ]]; then
+        gui_info "elio-backup" "ディスククローンが完了しました。"
+    else
         gui_error "エラー" "クローンに失敗しました (exit $rc)"
         return 1
     fi
-    gui_info "elio-backup" "ディスククローンが完了しました。"
+    ELIO_POST_MSG_FILE=""
 }
 
 gui_do_dup() {
@@ -2423,12 +2417,11 @@ WARNING: 転送先の全データが上書きされます。"
         pairs+=("${srcs[$i]}:${dsts[$i]}")
     done
 
-    # Execute
-    ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"
-    gui_progress_start "パーティションコピー中" "${#srcs[@]} ペアのコピーを実行しています..."
-    local rc=0
-    ( echo y | do_dup "${args[@]}" "${pairs[@]}" ) || rc=$?
-    gui_progress_stop
+    # Execute via the backend CLI (NDJSON event protocol).
+    ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"; export ELIO_POST_MSG_FILE
+    local core_args=(--yes "${args[@]}" "${pairs[@]}")
+    gui_run_core "パーティションコピー中: ${#srcs[@]} ペア" "${core_args[@]}"
+    local rc="${ELIO_CORE_RC:-1}"
 
     if [[ $rc -eq 0 ]]; then
         gui_info "elio-backup" "パーティションコピーが完了しました"
@@ -2501,14 +2494,14 @@ gui_do_todisk() {
     [[ -n "$boot_mode" ]] || { gui_error "キャンセルされました"; return 1; }
     [[ "$boot_mode" != "なし" ]] && boot_mode="$boot_mode" || boot_mode=""
 
-    # Execute (subshell so that die/exit doesn't kill the GUI)
-    ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"
-    gui_progress_start "ディスクエクスポート中" "パーティション統合を実行しています..."
-    local rc=0
-    local args=()
-    [[ -n "$boot_mode" ]] && args+=(--boot "$boot_mode")
-    ( do_export -o "$output" "${args[@]}" "${images[@]}" ) || rc=$?
-    gui_progress_stop
+    # Execute via the backend CLI (NDJSON event protocol). ELIO_POST_MSG_FILE
+    # must be exported so post_msg (grub-install 手順) reaches the frontend.
+    ELIO_POST_MSG_FILE="$TMP_DIR/post-msg.txt"; export ELIO_POST_MSG_FILE
+    local core_args=(--yes -o "$output")
+    [[ -n "$boot_mode" ]] && core_args+=(--boot "$boot_mode")
+    core_args+=("${images[@]}")
+    gui_run_core "ディスクエクスポート中" "${core_args[@]}"
+    local rc="${ELIO_CORE_RC:-1}"
 
     if [[ $rc -eq 0 ]]; then
         gui_info "elio-backup" "ディスクイメージが作成されました:\n$output"
