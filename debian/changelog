@@ -1,44 +1,4 @@
-elastio-snap (0.12.11-3) unstable; urgency=medium
-
-  * elio-backup: backend/frontend split over an NDJSON event protocol
-    (--json / --events-fd, --yes, --pass-fd); the zenity GUI now drives the
-    core through this protocol.
-  * Add elio-backup-gui: a PyGObject (GTK3) frontend with a resident
-    AppIndicator icon that runs as an unprivileged user, mirrors progress of
-    backup/restore/dup/clone/export onto the tray icon, and elevates the work
-    via pkexec.
-  * elio-backup: write a per-image sidecar <image>.meta.json (source size,
-    type, parent disk, fs/uuid) on full and incremental backups; restore uses
-    it for a capacity pre-check.
-  * elio-backup: add `restore --create-partitions` to recreate missing target
-    partitions onto a provably blank disk from the recorded size (guarded,
-    confirm defaults to no, never touches existing partitions; CLI-only, not
-    enabled by the GUI's --yes).
-  * tests: add tests/elio-backup-meta-test (meta round-trip, blank-disk
-    detection, partition sizing) runnable without root or real devices.
-  * packaging: move plain file copies into debian/*.install and let dh_fixperms
-    normalize modes; debian/rules now only handles multiarch paths, template
-    generation (.pc / dkms.conf) and a rename. Drop the elio-backup install
-    override (the unit test ships as a command via its .install entry).
-  * elio-backup-test: when installed (script under /usr, /bin, /sbin) write
-    results to /var/log/elio-backup-test instead of the previous, incorrect
-    /usr/bin/results; /var/tmp is used only if that is not creatable.
-  * restore --shrink: expand the image to a *sparse* raw file (dd conv=sparse)
-    so zero regions cost no space, letting a mostly-empty source fit even when
-    the compressed image shares the work filesystem; on residual ENOSPC, fail
-    with a clear -C hint instead of a raw "No space left" from zstd.
-
- -- AWASHIRO Ikuya <ikunya@gmail.com>  Sun, 13 Dec 2026 10:00:00 +0900
-
-elastio-snap (0.12.11-2) unstable; urgency=medium
-
-  * Add elio-backup package shipping /usr/bin/elio-backup, the
-    elio-backup-test suite (renamed from tests/run-tests.sh), the docs
-    (README.md, doc-elio-backup/*.md) and test metadata.
-
- -- AWASHIRO Ikuya <ikunya@gmail.com>  Sat, 12 Dec 2026 15:48:35 +0900
-
-elastio-snap (0.12.11-1) unstable; urgency=medium
+elastio-snap (0.12.11) unstable; urgency=medium
 
   * Initial Debian packaging using dpkg-buildpackage
 
