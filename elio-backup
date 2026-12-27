@@ -19,7 +19,7 @@ SSH_PORT=""
 SSH_IDENTITY=""
 FTP_URL=""
 FTP_USER=""
-FTP_PASS=""
+FTP_PASS="${FTP_PASS:-}"
 COMPRESS_TOOL=""
 COMPRESS_CMD=""
 DECOMPRESS_CMD=""
@@ -414,7 +414,7 @@ disk_is_blank() {
     is_block "$disk" || return 1
     t="$(lsblk -dn -o TYPE "$disk" 2>/dev/null || true)"
     [[ "$t" == "disk" ]] || return 1
-    np="$(lsblk -n -o TYPE "$disk" 2>/dev/null | grep -c '^part$')"
+    np="$(lsblk -n -o TYPE "$disk" 2>/dev/null | grep -c '^part$' || true)"
     [[ "$np" -eq 0 ]] || return 1
     [[ -z "$(blkid -o value -s TYPE "$disk" 2>/dev/null || true)" ]] || return 1
     findmnt -rn -S "$disk" >/dev/null 2>&1 && return 1
@@ -522,9 +522,12 @@ lftp_run() {
         auth_args+=(-u "$FTP_USER")
     fi
     if [[ -n "$FTP_PASS" ]]; then
-        auth_args+=(--env-password)
+        # 明示的に与えられたパスワードがある場合のみ LFTP_PASSWORD を設定する。
+        # 空のときは環境の LFTP_PASSWORD / ~/.netrc をそのまま利用する。
+        LFTP_PASSWORD="$FTP_PASS" lftp "${auth_args[@]}" --env-password "${args[@]}" "$FTP_URL"
+    else
+        lftp "${auth_args[@]}" "${args[@]}" "$FTP_URL"
     fi
-    LFTP_PASSWORD="${FTP_PASS:-}" lftp "${auth_args[@]}" "${args[@]}" "$FTP_URL"
 }
 
 ftp_check() {
@@ -1122,12 +1125,18 @@ do_export() {
         local size_bytes size_sectors aligned_sectors
         local ext="${img##*.}"
         parse_path "$img"
-        if [[ "$ext" == "zst" || "$ext" == "xz" || "$ext" == "gz" ]]; then
-            detect_compress_from_ext "${ext#.}"
-            size_bytes="$(r_cat | eval "$DECOMPRESS_CMD" | wc -c)"
-        else
-            size_bytes="$(stat -c%s "$img")"
+        # サイドカー .meta.json に記録された元サイズを優先し、無い場合だけ実測する。
+        size_bytes="$(read_meta_field "$img" size_bytes 2>/dev/null || true)"
+        if [[ ! "$size_bytes" =~ ^[0-9]+$ ]] || (( size_bytes <= 0 )); then
+            if [[ "$ext" == "zst" || "$ext" == "xz" || "$ext" == "gz" ]]; then
+                detect_compress_from_ext "${ext#.}"
+                size_bytes="$(r_cat | eval "$DECOMPRESS_CMD" | wc -c)"
+            else
+                size_bytes="$(r_size 2>/dev/null || true)"
+            fi
         fi
+        [[ "$size_bytes" =~ ^[0-9]+$ ]] || die "イメージのサイズを取得できません: $img" 10
+        parse_path "$img"
         size_sectors=$(( (size_bytes + sector_size - 1) / sector_size ))
         aligned_sectors=$(( (size_sectors + 2047) / 2048 * 2048 ))
 
@@ -1185,7 +1194,7 @@ do_export() {
             zst) detect_compress_from_ext zst; r_cat | zstd -d -c | dd of="$raw" bs=1M seek="$seek_mib" conv=notrunc status=progress ;;
             xz)  detect_compress_from_ext xz;  r_cat | xz -d -c       | dd of="$raw" bs=1M seek="$seek_mib" conv=notrunc status=progress ;;
             gz)  detect_compress_from_ext gz;  r_cat | gzip -d -c     | dd of="$raw" bs=1M seek="$seek_mib" conv=notrunc status=progress ;;
-            *)   dd if="$img" of="$raw" bs=1M seek="$seek_mib" conv=notrunc status=progress ;;
+            *)   r_cat | dd of="$raw" bs=1M seek="$seek_mib" conv=notrunc status=progress ;;
         esac
     done
 
@@ -1491,14 +1500,14 @@ do_dup() {
             dd if="$src" of="$dst" bs="$bs" $dd_flags status=progress \
                 || die "dd に失敗しました" 5
 
-            # Verify
+            # Verify (cksum: single-stream, avoids unstable process substitution)
             if [[ "$verify" == true ]]; then
-                local cmp_flags=""
-                [[ "$src" != /dev/loop* ]] && cmp_flags="iflag=direct"
-                log "  検証中..."
-                cmp <(dd if="$src" bs=4M $cmp_flags) \
-                    <(dd if="$dst" bs=4M) \
-                    || die "検証失敗: $src と $dst に差異があります" 9
+                local count4m sum_s sum_d
+                count4m=$(( $(blockdev --getsize64 "$src" 2>/dev/null || echo 0) / 4194304 ))
+                log "  検証中 (cksum)..."
+                sum_s=$(dd if="$src" bs=4M count=$count4m 2>/dev/null | cksum | cut -d' ' -f1,2)
+                sum_d=$(dd if="$dst" bs=4M count=$count4m 2>/dev/null | cksum | cut -d' ' -f1,2)
+                [[ "$sum_s" == "$sum_d" && -n "$sum_s" ]] || die "検証失敗: $src と $dst に差異があります" 9
                 log "  検証 OK"
             fi
         fi
@@ -2518,17 +2527,22 @@ main() {
     local json_stdout=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -p|-P) SSH_PORT="$2"; shift 2 ;;
+            -p|-P|-i|-C|--events-fd|--pass-fd)
+                [[ $# -ge 2 ]] || { err "$1 には引数が必要です"; exit 1; }
+                case "$1" in
+                    -p|-P)       SSH_PORT="$2" ;;
+                    -i)          SSH_IDENTITY="$2" ;;
+                    -C)          COW_DIR="$2" ;;
+                    --events-fd) JSON=1; EVENTS_FD="$2" ;;
+                    --pass-fd)   PASS_FD="$2" ;;
+                esac
+                shift 2 ;;
             -p?*)  SSH_PORT="${1#-p}"; shift ;;
             -P?*)  SSH_PORT="${1#-P}"; shift ;;
-            -i)    SSH_IDENTITY="$2"; shift 2 ;;
             -i*)   SSH_IDENTITY="${1#-i}"; shift ;;
-            -C)    COW_DIR="$2"; shift 2 ;;
             -C*)   COW_DIR="${1#-C}"; shift ;;
             --json)            JSON=1; json_stdout=1; shift ;;
-            --events-fd)       JSON=1; EVENTS_FD="$2"; shift 2 ;;
             --events-fd=*)     JSON=1; EVENTS_FD="${1#--events-fd=}"; shift ;;
-            --pass-fd)         PASS_FD="$2"; shift 2 ;;
             --pass-fd=*)       PASS_FD="${1#--pass-fd=}"; shift ;;
             -y|--yes)          ASSUME_YES=1; shift ;;
             *)     args+=("$1"); shift ;;
